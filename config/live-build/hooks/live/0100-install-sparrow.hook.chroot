@@ -1,0 +1,33 @@
+#!/bin/sh
+# Install PGP + SHA-256 verified Sparrow Wallet tarball into /opt/sparrowwallet
+set -eu
+
+STAGE_TARBALL="/var/cache/sparrow-stage/sparrowwallet.tar.gz"
+INSTALL_DIR="/opt/sparrowwallet"
+
+if [ ! -f "${STAGE_TARBALL}" ]; then
+    echo "[0100-install-sparrow] FATAL: Staged Sparrow tarball missing at ${STAGE_TARBALL}" >&2
+    exit 1
+fi
+
+echo "[0100-install-sparrow] Extracting verified Sparrow Wallet into ${INSTALL_DIR} ..."
+rm -rf "${INSTALL_DIR}"
+mkdir -p "${INSTALL_DIR}"
+tar -xzf "${STAGE_TARBALL}" --strip-components=1 -C "${INSTALL_DIR}"
+
+# Remove hardware wallet udev rules bundled with Sparrow (USB HW wallets are blocked by policy)
+rm -rf "${INSTALL_DIR}/lib/runtime/conf/udev"
+
+# Lock down ownership and read-only permissions
+chown -R root:root "${INSTALL_DIR}"
+chmod -R go-w "${INSTALL_DIR}"
+
+if [ ! -x "${INSTALL_DIR}/bin/Sparrow" ]; then
+    echo "[0100-install-sparrow] FATAL: Expected executable ${INSTALL_DIR}/bin/Sparrow not found!" >&2
+    exit 1
+fi
+
+# Clean staging tarball from chroot
+rm -rf /var/cache/sparrow-stage
+
+echo "[0100-install-sparrow] Sparrow Wallet installed successfully."

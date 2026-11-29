@@ -1,0 +1,125 @@
+#!/bin/sh
+# System-wide OS lockdown: remove forbidden packages, mask dangerous units,
+# enable kiosk security services, disable root shell, neutralize xdg-open.
+set -eu
+
+echo "[0300-hardening-system] Applying OS lockdown..."
+
+# Ensure forbidden networking, Bluetooth, remote access, automount, or terminal tools are absent
+FORBIDDEN_PKGS="
+sudo
+openssh-client
+openssh-server
+network-manager
+wpasupplicant
+bluez
+udisks2
+gvfs
+curl
+wget
+netcat-traditional
+netcat-openbsd
+nmap
+isc-dhcp-client
+dhcpcd-base
+avahi-daemon
+cups
+xterm
+rxvt-unicode
+nano
+vim
+vim-tiny
+ftp
+telnet
+rsync
+"
+for pkg in ${FORBIDDEN_PKGS}; do
+    if dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q "install ok installed"; then
+        echo "[0300-hardening-system] Purging forbidden package: ${pkg}"
+        apt-get purge -y --auto-remove "${pkg}" || true
+    fi
+done
+
+# Lock root account and assign non-interactive shell
+passwd -l root
+usermod -s /usr/sbin/nologin root
+
+# Remove any default live user if present
+if id -u user >/dev/null 2>&1; then
+    deluser --remove-home user || true
+fi
+
+# Neutralize xdg-open so clicking external docs/links in Sparrow cannot spawn external processes
+cat > /usr/bin/xdg-open <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 0755 /usr/bin/xdg-open
+
+# Fix executable bits on kiosk scripts and initramfs hook
+chmod 0755 \
+    /usr/lib/sparrow-kiosk/sparrow-vaultd.py \
+    /usr/lib/sparrow-kiosk/sparrow-usb-lockdown.py \
+    /usr/lib/sparrow-kiosk/vault_client.py \
+    /usr/lib/sparrow-kiosk/kiosk-bar.py \
+    /usr/lib/sparrow-kiosk/vault-ui.py \
+    /usr/lib/sparrow-kiosk/sparrow-kiosk-session.sh \
+    /usr/lib/sparrow-kiosk/kiosk-login-shell \
+    /usr/bin/sparrow-kiosk-launch \
+    /etc/initramfs-tools/hooks/sparrow-kiosk-initramfs
+
+chmod 0644 /etc/nftables.conf
+chmod 0600 /etc/usbguard/usbguard-daemon.conf
+
+# Seed a default-block usbguard rules.conf before first boot (overwritten at boot by sparrow-usb-lockdown.py)
+mkdir -p /etc/usbguard /var/log/usbguard
+printf 'block\n' > /etc/usbguard/rules.conf
+chmod 0600 /etc/usbguard/rules.conf
+
+# Mask virtual consoles tty2-6, rescue/emergency/debug shells, networking, Bluetooth, and sleep/hibernate
+MASK_UNITS="
+getty@tty2.service
+getty@tty3.service
+getty@tty4.service
+getty@tty5.service
+getty@tty6.service
+serial-getty@.service
+ctrl-alt-del.target
+debug-shell.service
+rescue.target
+rescue.service
+emergency.target
+emergency.service
+systemd-networkd.service
+systemd-networkd.socket
+systemd-resolved.service
+systemd-timesyncd.service
+networking.service
+bluetooth.service
+wpa_supplicant.service
+ModemManager.service
+sleep.target
+suspend.target
+hibernate.target
+hybrid-sleep.target
+suspend-then-hibernate.target
+"
+for unit in ${MASK_UNITS}; do
+    systemctl mask "${unit}" 2>/dev/null || true
+done
+
+# Enable kiosk security & lifecycle units
+systemctl enable \
+    sparrow-usb-lockdown.service \
+    usbguard.service \
+    nftables.service \
+    sparrow-vaultd.service \
+    sparrow-ram-wipe.service
+
+# Set clean hostname
+echo "sparrow-kiosk" > /etc/hostname
+cat > /etc/hosts <<'EOF'
+127.0.0.1 localhost sparrow-kiosk
+EOF
+
+echo "[0300-hardening-system] System lockdown complete."

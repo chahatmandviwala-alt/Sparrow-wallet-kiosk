@@ -1,0 +1,22 @@
+#!/bin/sh
+# Final rootfs cleanup for minimal, deterministic live squashfs image
+set -eu
+
+echo "[0900-cleanup] Cleaning apt caches, docs, logs, and machine-id..."
+
+apt-get autoremove -y --purge || true
+apt-get clean
+rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/*
+find /var/log -type f -delete
+mkdir -p /var/log/usbguard
+rm -rf /tmp/* /var/tmp/*
+rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+
+# Reset machine-id so each live boot gets a fresh ephemeral ID in RAM
+truncate -s 0 /etc/machine-id
+rm -f /var/lib/dbus/machine-id
+
+# Remove SSH/host keys if any ever existed
+rm -f /etc/ssh/ssh_host_* 2>/dev/null || true
+
+echo "[0900-cleanup] Cleanup complete."

@@ -1,0 +1,14 @@
+[Unit]
+Description=Sparrow Wallet Kiosk Early USB & Radio Lockdown
+DefaultDependencies=no
+After=systemd-udevd.service local-fs.target
+Before=usbguard.service getty@tty1.service sparrow-vaultd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/lib/sparrow-kiosk/sparrow-usb-lockdown.py
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=usbguard.service

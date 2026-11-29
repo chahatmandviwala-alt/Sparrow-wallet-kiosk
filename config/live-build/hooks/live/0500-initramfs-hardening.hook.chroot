@@ -1,0 +1,18 @@
+#!/bin/sh
+# Rebuild initramfs AFTER kernel module pruning so no forbidden networking,
+# Bluetooth, or internal storage drivers exist inside the initramfs either.
+set -eu
+
+echo "[0500-initramfs-hardening] Rebuilding hardened initramfs..."
+update-initramfs -u -k all
+
+# Verify no forbidden modules sneaked into initramfs
+for img in /boot/initrd.img-*; do
+    [ -f "${img}" ] || continue
+    if lsinitramfs "${img}" | grep -E '/(ahci|nvme|mmc_core|bluetooth|btusb|iwlwifi|e1000|r8169|virtio_net|virtio_blk|thunderbolt|firewire-core)\.ko'; then
+        echo "[0500-initramfs-hardening] FATAL: Forbidden kernel module detected in ${img}!" >&2
+        exit 1
+    fi
+done
+
+echo "[0500-initramfs-hardening] Initramfs verified clean."

@@ -1,0 +1,28 @@
+[Unit]
+Description=Sparrow Wallet Kiosk Privilege-Separated LUKS2 Vault Daemon
+After=local-fs.target sparrow-usb-lockdown.service
+Before=getty@tty1.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/lib/sparrow-kiosk/sparrow-vaultd.py
+Restart=on-failure
+RestartSec=1
+User=root
+Group=root
+RuntimeDirectory=sparrow-vault
+RuntimeDirectoryMode=0750
+UMask=0077
+# Sandboxing compatible with host-namespace mount/cryptsetup/sfdisk/systemctl poweroff.
+# NOTE: Must remain in the host mount namespace (do NOT set PrivateNetwork/PrivateTmp/ProtectSystem)
+# so mounting /dev/mapper/sparrow-wallet at /home/kiosk/wallet is visible to the kiosk session,
+# and so air-gap telemetry inspects the real host /sys/class/net.
+# AF_INET/AF_INET6 sockets are still blocked at seccomp level via RestrictAddressFamilies.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

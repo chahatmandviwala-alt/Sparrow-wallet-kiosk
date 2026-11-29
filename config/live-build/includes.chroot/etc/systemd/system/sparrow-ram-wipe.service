@@ -1,0 +1,15 @@
+[Unit]
+Description=Sparrow Wallet Kiosk Clean Vault Unmount & Key Eviction on Shutdown
+DefaultDependencies=no
+After=sparrow-vaultd.service
+Before=shutdown.target reboot.target halt.target poweroff.target umount.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/bin/python3 /usr/lib/sparrow-kiosk/sparrow-vaultd.py --teardown-only
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

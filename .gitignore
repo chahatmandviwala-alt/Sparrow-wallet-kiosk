@@ -1,0 +1,19 @@
+# Build artifacts & caches
+/build/
+/out/
+/cache/
+*.iso
+*.iso.sha256
+*.img
+*.qcow2
+*.log
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Editor & OS junk
+.DS_Store
+*.swp
+*~

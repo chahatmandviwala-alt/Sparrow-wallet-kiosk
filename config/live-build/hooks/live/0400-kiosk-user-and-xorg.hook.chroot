@@ -1,0 +1,48 @@
+#!/bin/sh
+# Create unprivileged locked-down `kiosk` user, configure exclusive /home/kiosk/wallet
+# mountpoint, and strip SUID/SGID binaries across the rootfs.
+set -eu
+
+echo "[0400-kiosk-user-and-xorg] Configuring kiosk user..."
+
+# Register restricted kiosk login shell in /etc/shells
+if ! grep -qx "/usr/lib/sparrow-kiosk/kiosk-login-shell" /etc/shells 2>/dev/null; then
+    echo "/usr/lib/sparrow-kiosk/kiosk-login-shell" >> /etc/shells
+fi
+
+# Create kiosk user (UID 1000) with restricted login shell and locked password
+if ! id -u kiosk >/dev/null 2>&1; then
+    useradd \
+        --uid 1000 \
+        --create-home \
+        --home-dir /home/kiosk \
+        --shell /usr/lib/sparrow-kiosk/kiosk-login-shell \
+        --comment "Sparrow Wallet Kiosk" \
+        kiosk
+fi
+passwd -l kiosk
+
+# Grant strictly minimal hardware groups:
+#   video  -> V4L2 webcam access for QR code scanning
+#   render -> DRM GPU acceleration for JavaFX
+# Explicitly NOT in sudo, adm, disk, plugdev, netdev, bluetooth, dialout, cdrom, floppy.
+for grp in video render; do
+    if getent group "${grp}" >/dev/null 2>&1; then
+        usermod -aG "${grp}" kiosk
+    fi
+done
+
+# Pre-create exclusive wallet mountpoint (locked until LUKS2 or ephemeral tmpfs mounts over it)
+mkdir -p /home/kiosk/wallet
+chown -R kiosk:kiosk /home/kiosk
+chmod 0700 /home/kiosk /home/kiosk/wallet
+
+# Ensure X11 socket dir exists with sticky bit
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+
+# Strip ALL SUID and SGID bits across the root filesystem (zero privilege escalation surface)
+echo "[0400-kiosk-user-and-xorg] Stripping all SUID/SGID bits..."
+find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -print -exec chmod a-s {} +
+
+echo "[0400-kiosk-user-and-xorg] Kiosk user and Xorg setup complete."

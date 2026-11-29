@@ -1,0 +1,30 @@
+#!/bin/sh
+set -e
+
+BOOTAPPEND_HARDENING="boot=live components quiet toram=filesystem.squashfs nopersistence noautologin noeject live-config.noroot live-config.nocomponents=user-setup,sudo,openssh-server,login,xserver-xorg,xinit lockdown=integrity slab_nomalloc init_on_alloc=1 init_on_free=1 page_alloc.shuffle=1 pti=on vsyscall=none debugfs=off ipv6.disable=1 sysrq_always_enabled=0 modprobe.blacklist=ahci,libahci,libata,ata_piix,ata_generic,nvme,nvme_core,sdhci,sdhci_pci,mmc_core,mmc_block,rtsx_pci,rtsx_usb,bluetooth,btusb,iwlwifi,cfg80211,mac80211,e1000,e1000e,r8169,igb,ixgbe,tg3,bnx2,virtio_net,virtio_blk,virtio_scsi,thunderbolt,firewire_core,vmd"
+
+lb config noauto \
+    --distribution "trixie" \
+    --architectures "amd64" \
+    --archive-areas "main" \
+    --mirror-bootstrap "https://deb.debian.org/debian" \
+    --mirror-chroot "https://deb.debian.org/debian" \
+    --mirror-chroot-security "https://security.debian.org/debian-security" \
+    --mirror-binary "https://deb.debian.org/debian" \
+    --mirror-binary-security "https://security.debian.org/debian-security" \
+    --binary-images "iso-hybrid" \
+    --bootloaders "grub-pc,grub-efi" \
+    --debian-installer "false" \
+    --memtest "none" \
+    --apt-recommends "false" \
+    --apt-indices "false" \
+    --security "true" \
+    --updates "true" \
+    --checksums "sha256" \
+    --firmware-binary "false" \
+    --firmware-chroot "false" \
+    --iso-volume "SPARROW_KIOSK" \
+    --iso-application "Sparrow Wallet Air-Gapped Kiosk" \
+    --iso-publisher "Sparrow Wallet Kiosk Project" \
+    --bootappend-live "${BOOTAPPEND_HARDENING}" \
+    "${@}"

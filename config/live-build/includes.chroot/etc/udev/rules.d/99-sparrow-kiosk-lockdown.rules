@@ -1,0 +1,24 @@
+# Sparrow Wallet Kiosk — Defense-in-Depth udev Lockdown Rules
+# Independently deauthorizes any newly inserted USB mass storage (other than the
+# verified boot USB port), wireless/Bluetooth, network/CDC, or smartcard device.
+
+# Block any USB Wireless / Bluetooth (class e0), CDC/Network (02, 0a), SmartCard (0b),
+# MTP/Imaging (06), or Printer (07) interface unconditionally
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", \
+  ATTR{bInterfaceClass}=="e0|02|0a|0b|06|07|dc", \
+  ATTR{../authorized}="0"
+
+# Block any USB Mass Storage (class 08) device whose USB port != boot USB port
+# (Guard on existence of boot-usb-port so initramfs can mount the boot USB;
+# sparrow-usb-lockdown.service creates this file and immediately deauthorizes
+# any non-boot USB storage already connected before USBGuard/kiosk start.)
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", \
+  ATTR{bInterfaceClass}=="08", \
+  PROGRAM="/bin/sh -c '[ -f /run/sparrow-kiosk/boot-usb-port ] || exit 1; port=$(cat /run/sparrow-kiosk/boot-usb-port); parent=$(basename $(dirname /sys$env{DEVPATH})); [ \"$parent\" != \"$port\" ]'", \
+  ATTR{../authorized}="0"
+
+# Never expose non-boot block devices to unprivileged users
+SUBSYSTEM=="block", KERNEL=="sd*", GROUP="root", MODE="0600"
+SUBSYSTEM=="block", KERNEL=="nvme*", GROUP="root", MODE="0600"
+SUBSYSTEM=="block", KERNEL=="mmcblk*", GROUP="root", MODE="0600"
+SUBSYSTEM=="block", KERNEL=="vd*", GROUP="root", MODE="0600"

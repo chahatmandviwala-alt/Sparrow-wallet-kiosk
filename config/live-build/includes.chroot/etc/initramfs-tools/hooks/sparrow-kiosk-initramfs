@@ -1,0 +1,33 @@
+#!/bin/sh
+# Ensure initramfs includes USB boot + dm-crypt/LUKS2 modules and excludes
+# all blacklisted networking, Bluetooth, and internal storage modules.
+set -e
+
+PREREQ=""
+prereqs() {
+    echo "${PREREQ}"
+}
+
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+# Required for USB boot and LUKS2 ext4 wallet partition
+for mod in usbcore usb-common xhci-hcd xhci-pci ehci-hcd ehci-pci ohci-hcd ohci-pci uhci-hcd \
+           usb-storage uas scsi_mod sd_mod cdrom isofs squashfs overlay ext4 \
+           dm-mod dm-crypt; do
+    manual_add_modules "${mod}" 2>/dev/null || true
+done
+
+# Copy modprobe blacklist into initramfs as defense-in-depth
+mkdir -p "${DESTDIR}/etc/modprobe.d"
+if [ -f /etc/modprobe.d/99-sparrow-kiosk-blacklist.conf ]; then
+    cp /etc/modprobe.d/99-sparrow-kiosk-blacklist.conf "${DESTDIR}/etc/modprobe.d/"
+fi
+
+exit 0

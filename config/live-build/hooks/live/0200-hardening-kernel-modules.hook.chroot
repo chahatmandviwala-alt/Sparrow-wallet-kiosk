@@ -1,0 +1,137 @@
+#!/bin/sh
+# Physically remove networking, Bluetooth, internal storage, DMA bus, and
+# unneeded filesystem kernel modules from every installed kernel, then rebuild
+# module dependency maps.
+set -eu
+
+echo "[0200-hardening-kernel-modules] Pruning forbidden kernel modules..."
+
+for kdir in /lib/modules/*; do
+    [ -d "${kdir}/kernel" ] || continue
+    kver="$(basename "${kdir}")"
+    echo "[0200-hardening-kernel-modules] Hardening kernel ${kver} ..."
+
+    # 1. Networking, Wi-Fi, WWAN, USB-Ethernet, Bluetooth, NFC, CAN, network filesystems
+    rm -rf \
+        "${kdir}/kernel/drivers/net" \
+        "${kdir}/kernel/drivers/bluetooth" \
+        "${kdir}/kernel/drivers/nfc" \
+        "${kdir}/kernel/drivers/isdn" \
+        "${kdir}/kernel/drivers/atm" \
+        "${kdir}/kernel/drivers/infiniband" \
+        "${kdir}/kernel/net/bluetooth" \
+        "${kdir}/kernel/net/wireless" \
+        "${kdir}/kernel/net/mac80211" \
+        "${kdir}/kernel/net/nfc" \
+        "${kdir}/kernel/net/can" \
+        "${kdir}/kernel/net/9p" \
+        "${kdir}/kernel/net/ceph" \
+        "${kdir}/kernel/net/sunrpc" \
+        "${kdir}/kernel/net/tipc" \
+        "${kdir}/kernel/net/sctp" \
+        "${kdir}/kernel/net/wimax" \
+        "${kdir}/kernel/net/ieee802154" \
+        "${kdir}/kernel/net/6lowpan" \
+        "${kdir}/kernel/drivers/staging/rtl"* \
+        "${kdir}/kernel/drivers/staging/wlan"* \
+        "${kdir}/kernel/drivers/staging/vt665"* \
+        "${kdir}/kernel/drivers/usb/class/cdc-wdm"* \
+        "${kdir}/kernel/drivers/usb/class/cdc-acm"* \
+        "${kdir}/kernel/drivers/usb/serial"
+
+    # 2. Internal storage: SATA/PATA/AHCI, NVMe, Intel VMD, MMC/SD/eMMC, Card Readers
+    rm -rf \
+        "${kdir}/kernel/drivers/ata" \
+        "${kdir}/kernel/drivers/nvme" \
+        "${kdir}/kernel/drivers/mmc" \
+        "${kdir}/kernel/drivers/misc/cardreader" \
+        "${kdir}/kernel/drivers/memstick" \
+        "${kdir}/kernel/drivers/pci/controller/vmd"*
+
+    # 3. DMA external buses: Thunderbolt & FireWire
+    rm -rf \
+        "${kdir}/kernel/drivers/thunderbolt" \
+        "${kdir}/kernel/drivers/firewire"
+
+    # 4. Non-USB block, RAID, SAS/FC/iSCSI, and legacy SCSI HBA drivers
+    #    Keep ONLY loop.ko* (for squashfs), scsi_mod/scsi_common/sd_mod (for USB boot drive),
+    #    and drivers/cdrom/cdrom.ko* (symbol dependency of isofs.ko; sr_mod stays removed).
+    rm -rf \
+        "${kdir}/kernel/drivers/message" \
+        "${kdir}/kernel/drivers/md/md-mod"* \
+        "${kdir}/kernel/drivers/md/raid"* \
+        "${kdir}/kernel/drivers/md/linear"*
+
+    if [ -d "${kdir}/kernel/drivers/block" ]; then
+        find "${kdir}/kernel/drivers/block" -mindepth 1 ! -name 'loop.ko*' -exec rm -rf {} +
+    fi
+    if [ -d "${kdir}/kernel/drivers/scsi" ]; then
+        find "${kdir}/kernel/drivers/scsi" -mindepth 1 \
+            ! -name 'scsi_mod.ko*' \
+            ! -name 'scsi_common.ko*' \
+            ! -name 'sd_mod.ko*' \
+            -exec rm -rf {} +
+    fi
+
+    # 5. Unneeded / external / network filesystems
+    #    Keep ONLY: ext4, jbd2, mbcache, iso9660, squashfs, overlay, nls, crypto, efivarfs, configfs, pstore
+    rm -rf \
+        "${kdir}/kernel/fs/ntfs"* \
+        "${kdir}/kernel/fs/exfat" \
+        "${kdir}/kernel/fs/fat" \
+        "${kdir}/kernel/fs/btrfs" \
+        "${kdir}/kernel/fs/xfs" \
+        "${kdir}/kernel/fs/jfs" \
+        "${kdir}/kernel/fs/f2fs" \
+        "${kdir}/kernel/fs/cifs" \
+        "${kdir}/kernel/fs/smb" \
+        "${kdir}/kernel/fs/nfs" \
+        "${kdir}/kernel/fs/nfsd" \
+        "${kdir}/kernel/fs/nfs_common" \
+        "${kdir}/kernel/fs/lockd" \
+        "${kdir}/kernel/fs/fuse" \
+        "${kdir}/kernel/fs/9p" \
+        "${kdir}/kernel/fs/ceph" \
+        "${kdir}/kernel/fs/ocfs2" \
+        "${kdir}/kernel/fs/gfs2" \
+        "${kdir}/kernel/fs/udf" \
+        "${kdir}/kernel/fs/hfs" \
+        "${kdir}/kernel/fs/hfsplus" \
+        "${kdir}/kernel/fs/affs" \
+        "${kdir}/kernel/fs/befs" \
+        "${kdir}/kernel/fs/bfs" \
+        "${kdir}/kernel/fs/cramfs" \
+        "${kdir}/kernel/fs/efs" \
+        "${kdir}/kernel/fs/erofs" \
+        "${kdir}/kernel/fs/freevxfs" \
+        "${kdir}/kernel/fs/hpfs" \
+        "${kdir}/kernel/fs/jffs2" \
+        "${kdir}/kernel/fs/minix" \
+        "${kdir}/kernel/fs/nilfs2" \
+        "${kdir}/kernel/fs/omfs" \
+        "${kdir}/kernel/fs/qnx4" \
+        "${kdir}/kernel/fs/qnx6" \
+        "${kdir}/kernel/fs/reiserfs" \
+        "${kdir}/kernel/fs/romfs" \
+        "${kdir}/kernel/fs/sysv" \
+        "${kdir}/kernel/fs/ubifs" \
+        "${kdir}/kernel/fs/ufs" \
+        "${kdir}/kernel/fs/zonefs"
+
+    depmod -a "${kver}"
+done
+
+# Ensure no wireless/bluetooth firmware blobs exist in /lib/firmware
+rm -rf \
+    /lib/firmware/iwlwifi* \
+    /lib/firmware/intel/ibt* \
+    /lib/firmware/brcm \
+    /lib/firmware/ath* \
+    /lib/firmware/rtw* \
+    /lib/firmware/rtlwifi \
+    /lib/firmware/rtl_bt \
+    /lib/firmware/mediatek/BT* \
+    /lib/firmware/mediatek/WIFI* \
+    /lib/firmware/qca 2>/dev/null || true
+
+echo "[0200-hardening-kernel-modules] Done."

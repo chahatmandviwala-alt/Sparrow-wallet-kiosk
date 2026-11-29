@@ -1,0 +1,11 @@
+#!/bin/sh
+# Restricted login shell for user `kiosk`.
+# Immediately launches the locked-down X11 kiosk session on tty1 and loops
+# so no interactive shell prompt can ever be reached.
+
+while true; do
+    if [ "$(tty 2>/dev/null || true)" = "/dev/tty1" ]; then
+        startx /usr/lib/sparrow-kiosk/sparrow-kiosk-session.sh -- -nolisten tcp vt1 >/dev/null 2>&1 || true
+    fi
+    sleep 1
+done

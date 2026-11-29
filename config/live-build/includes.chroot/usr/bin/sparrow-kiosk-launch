@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Sparrow Wallet Kiosk — Locked-Down Offline Sparrow Launcher
+# Ensures Sparrow runs strictly in OFFLINE mode with wallets stored exclusively
+# in /home/kiosk/wallet (LUKS2 persisted or ephemeral tmpfs) while config/logs
+# stay strictly in ephemeral RAM (/home/kiosk/.sparrow).
+set -euo pipefail
+
+WALLET_DIR="/home/kiosk/wallet"
+SPARROW_HOME="/home/kiosk/.sparrow"
+SPARROW_BIN="/opt/sparrowwallet/bin/Sparrow"
+
+if [[ ! -d "${WALLET_DIR}" || ! -w "${WALLET_DIR}" ]]; then
+    echo "[sparrow-kiosk-launch] ERROR: ${WALLET_DIR} is not mounted/writable." >&2
+    exit 1
+fi
+
+mkdir -p "${SPARROW_HOME}"
+chmod 700 "${SPARROW_HOME}"
+
+# Symlink default wallets folder directly to the exclusive persistence mountpoint
+if [[ ! -L "${SPARROW_HOME}/wallets" ]]; then
+    rm -rf "${SPARROW_HOME}/wallets"
+    ln -s "${WALLET_DIR}" "${SPARROW_HOME}/wallets"
+fi
+
+# Always write a fresh offline-locked config in ephemeral RAM
+cat > "${SPARROW_HOME}/config" <<'EOF'
+{
+  "mode": "OFFLINE",
+  "checkNewVersions": false,
+  "exchangeSource": "NONE",
+  "walletsDir": "/home/kiosk/wallet",
+  "loadRecentWallets": false,
+  "suggestChangeWalletsDir": false,
+  "theme": "DARK",
+  "useZbar": true,
+  "preventSleep": false
+}
+EOF
+chmod 600 "${SPARROW_HOME}/config"
+
+export HOME="/home/kiosk"
+export XDG_CONFIG_HOME="/home/kiosk/.config"
+export XDG_DATA_HOME="/home/kiosk/.local/share"
+export XDG_CACHE_HOME="/home/kiosk/.cache"
+export _JAVA_AWT_WM_NONREPARENTING=1
+
+exec "${SPARROW_BIN}" "$@"
