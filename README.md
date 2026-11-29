@@ -78,7 +78,9 @@ Output artifacts are written to `out/`:
 - `out/sparrow-kiosk-2.5.7-amd64.iso`
 - `out/sparrow-kiosk-2.5.7-amd64.iso.sha256`
 
-### 2. Audit & Test the Built ISO
+You can also build and download the ISO directly on GitHub via **Actions -> Build ISO -> Run workflow** (`.github/workflows/build-iso.yml`), with optional toggles for static auditing and QEMU verification, or publish a release automatically by pushing a `v*` git tag.
+
+### 2. Audit & Test the Built ISO (Optional)
 
 ```bash
 # Run Python unit tests (sparrow-vaultd & USB lockdown policy)
