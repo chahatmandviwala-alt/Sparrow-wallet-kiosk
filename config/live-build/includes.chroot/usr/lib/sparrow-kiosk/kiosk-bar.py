@@ -233,6 +233,9 @@ class KioskBar(Gtk.Window):
         self.shutdown_btn.connect("clicked", self.on_shutdown_clicked)
         box.pack_start(self.shutdown_btn, False, False, 0)
 
+        self._poll_in_flight = False
+        self._dialog_open = False
+
         self.connect("realize", self._on_realize)
         self.connect("delete-event", lambda *_: True)  # Prevent closing the top bar
 
@@ -271,17 +274,23 @@ class KioskBar(Gtk.Window):
 
         self.cam_label.set_text("QR CAM" if has_webcam() else "NO CAM")
 
+        if self._poll_in_flight:
+            return True
+        self._poll_in_flight = True
+
         def worker() -> None:
-            resp = vault_client.request({"cmd": "status"}, timeout=5.0)
+            resp = vault_client.request({"cmd": "status"}, timeout=8.0)
             GLib.idle_add(self._apply_status, resp)
 
         threading.Thread(target=worker, daemon=True).start()
         return True
 
     def _apply_status(self, resp: dict) -> bool:
+        self._poll_in_flight = False
+
         if not resp.get("ok"):
             self.vault_pill.set_text("VAULT OFFLINE")
-            self.vault_pill.set_tooltip_text("sparrow-vaultd daemon is not responding")
+            self.vault_pill.set_tooltip_text(resp.get("error", "sparrow-vaultd daemon is not responding"))
             self._set_pill_class(self.vault_pill, "pill-red")
             self.lock_btn.set_sensitive(False)
             return False
@@ -308,6 +317,23 @@ class KioskBar(Gtk.Window):
             self._set_pill_class(self.vault_pill, "pill-amber")
             self.lock_btn.set_sensitive(True)
             self.lock_btn.set_label("End Session")
+        elif state == "locking":
+            self.vault_pill.set_text("LOCKING VAULT...")
+            self.vault_pill.set_tooltip_text("Flushing buffers, unmounting /home/kiosk/wallet, and wiping keys")
+            self._set_pill_class(self.vault_pill, "pill-amber")
+            self.lock_btn.set_sensitive(False)
+        elif state in ("unlocking", "initializing"):
+            self.vault_pill.set_text("UNLOCKING..." if state == "unlocking" else "CREATING VAULT...")
+            self.vault_pill.set_tooltip_text("Vault operation in progress")
+            self._set_pill_class(self.vault_pill, "pill-amber")
+            self.lock_btn.set_sensitive(False)
+        elif state in ("powering_off", "rebooting"):
+            self.vault_pill.set_text("SHUTTING DOWN..." if state == "powering_off" else "REBOOTING...")
+            self.vault_pill.set_tooltip_text("Vault locked; system power action in progress")
+            self._set_pill_class(self.vault_pill, "pill-amber")
+            self.lock_btn.set_sensitive(False)
+            self.reboot_btn.set_sensitive(False)
+            self.shutdown_btn.set_sensitive(False)
         elif state == "locked":
             self.vault_pill.set_text("VAULT LOCKED")
             self.vault_pill.set_tooltip_text("LUKS2 partition locked")
@@ -321,6 +347,9 @@ class KioskBar(Gtk.Window):
         return False
 
     def _confirm(self, title: str, message: str, action_label: str, *, danger: bool = True) -> bool:
+        if self._dialog_open:
+            return False
+        self._dialog_open = True
         dialog = Gtk.MessageDialog(
             transient_for=None,
             modal=True,
@@ -328,18 +357,44 @@ class KioskBar(Gtk.Window):
             buttons=Gtk.ButtonsType.NONE,
             text=title,
         )
-        dialog.set_title(title)
-        dialog.set_keep_above(True)
-        dialog.format_secondary_text(message)
-        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        ok_btn = dialog.add_button(action_label, Gtk.ResponseType.OK)
-        if danger:
-            ok_btn.get_style_context().add_class("bar-btn-danger")
-        dialog.set_position(Gtk.WindowPosition.CENTER)
-        dialog.present()
-        resp = dialog.run()
-        dialog.destroy()
-        return resp == Gtk.ResponseType.OK
+        try:
+            dialog.set_title(title)
+            dialog.set_keep_above(True)
+            dialog.format_secondary_text(message)
+            dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            ok_btn = dialog.add_button(action_label, Gtk.ResponseType.OK)
+            if danger:
+                ok_btn.get_style_context().add_class("bar-btn-danger")
+            dialog.set_position(Gtk.WindowPosition.CENTER)
+            dialog.present()
+            resp = dialog.run()
+            return resp == Gtk.ResponseType.OK
+        finally:
+            dialog.destroy()
+            self._dialog_open = False
+
+    def _show_error(self, title: str, message: str) -> bool:
+        if self._dialog_open:
+            return False
+        self._dialog_open = True
+        dialog = Gtk.MessageDialog(
+            transient_for=None,
+            modal=True,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        try:
+            dialog.set_title(title)
+            dialog.set_keep_above(True)
+            dialog.format_secondary_text(message)
+            dialog.set_position(Gtk.WindowPosition.CENTER)
+            dialog.present()
+            dialog.run()
+        finally:
+            dialog.destroy()
+            self._dialog_open = False
+        return False
 
     def on_scale_clicked(self, _btn: Gtk.Button) -> None:
         new_scale = display_scale.cycle_scale(self.scale)
@@ -373,9 +428,32 @@ class KioskBar(Gtk.Window):
         os.execv(sys.executable, [sys.executable, "/usr/lib/sparrow-kiosk/kiosk-bar.py"])
 
     def _run_vault_cmd(self, cmd: str) -> None:
+        if cmd == "lock":
+            self.vault_pill.set_text("LOCKING VAULT...")
+            self._set_pill_class(self.vault_pill, "pill-amber")
+            self.lock_btn.set_sensitive(False)
+        elif cmd in ("reboot", "poweroff"):
+            self.vault_pill.set_text("REBOOTING..." if cmd == "reboot" else "SHUTTING DOWN...")
+            self._set_pill_class(self.vault_pill, "pill-amber")
+            self.lock_btn.set_sensitive(False)
+            self.reboot_btn.set_sensitive(False)
+            self.shutdown_btn.set_sensitive(False)
+
         def worker() -> None:
-            vault_client.request({"cmd": cmd}, timeout=30.0)
-            GLib.idle_add(self._poll_status)
+            resp = vault_client.request({"cmd": cmd}, timeout=60.0)
+
+            def done() -> bool:
+                if not resp.get("ok"):
+                    self.reboot_btn.set_sensitive(True)
+                    self.shutdown_btn.set_sensitive(True)
+                    self._show_error(
+                        f"Vault Command Failed ({cmd})",
+                        resp.get("error", "Unknown error communicating with vault service."),
+                    )
+                self._poll_status()
+                return False
+
+            GLib.idle_add(done)
 
         threading.Thread(target=worker, daemon=True).start()
 
