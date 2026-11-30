@@ -5,7 +5,7 @@
 
 while true; do
     if [ "$(tty 2>/dev/null || true)" = "/dev/tty1" ]; then
-        startx /usr/lib/sparrow-kiosk/sparrow-kiosk-session.sh -- -nolisten tcp vt1 >/dev/null 2>&1 || true
+        startx /usr/lib/sparrow-kiosk/sparrow-kiosk-session.sh -- -nolisten tcp -noreset vt1 >/dev/null 2>&1 || true
     fi
     sleep 1
 done

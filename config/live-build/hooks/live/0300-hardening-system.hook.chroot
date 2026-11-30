@@ -60,6 +60,7 @@ chmod 0755 /usr/bin/xdg-open
 chmod 0755 \
     /usr/lib/sparrow-kiosk/sparrow-vaultd.py \
     /usr/lib/sparrow-kiosk/sparrow-usb-lockdown.py \
+    /usr/lib/sparrow-kiosk/display_scale.py \
     /usr/lib/sparrow-kiosk/vault_client.py \
     /usr/lib/sparrow-kiosk/kiosk-bar.py \
     /usr/lib/sparrow-kiosk/vault-ui.py \

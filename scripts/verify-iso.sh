@@ -161,6 +161,7 @@ for required in \
     "squashfs-root/opt/sparrowwallet/bin/Sparrow" \
     "squashfs-root/usr/lib/sparrow-kiosk/sparrow-vaultd.py" \
     "squashfs-root/usr/lib/sparrow-kiosk/sparrow-usb-lockdown.py" \
+    "squashfs-root/usr/lib/sparrow-kiosk/display_scale.py" \
     "squashfs-root/usr/lib/sparrow-kiosk/kiosk-bar.py" \
     "squashfs-root/usr/lib/sparrow-kiosk/vault-ui.py" \
     "squashfs-root/usr/lib/sparrow-kiosk/openbox-rc.xml" \
@@ -169,6 +170,7 @@ for required in \
     "squashfs-root/etc/nftables.conf" \
     "squashfs-root/etc/usbguard/usbguard-daemon.conf" \
     "squashfs-root/etc/X11/xorg.conf.d/10-kiosk-lockdown.conf" \
+    "squashfs-root/etc/X11/xorg.conf.d/20-touchpad.conf" \
     "squashfs-root/etc/udev/rules.d/99-sparrow-kiosk-lockdown.rules" \
     "squashfs-root/home/kiosk/wallet"; do
     if grep -q "${required}" "${SQUASH_LIST}"; then

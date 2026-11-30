@@ -2,17 +2,6 @@ name: Build ISO
 
 on:
   workflow_dispatch:
-    inputs:
-      run_static_audit:
-        description: "Run static security audit (scripts/verify-iso.sh, ~3s)"
-        required: false
-        default: false
-        type: boolean
-      run_qemu_e2e:
-        description: "Run 2-boot QEMU E2E runtime verification (~8m)"
-        required: false
-        default: false
-        type: boolean
   push:
     tags:
       - "v*"
@@ -37,20 +26,6 @@ jobs:
       - name: Build Debian 13 Sparrow Wallet Kiosk ISO
         run: ./build.sh --docker
 
-      - name: Run static security audit (optional)
-        if: ${{ inputs.run_static_audit == true }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xorriso squashfs-tools cpio zstd
-          ./scripts/verify-iso.sh "out/${{ steps.versions.outputs.iso_name }}"
-
-      - name: Run 2-boot QEMU E2E verification (optional)
-        if: ${{ inputs.run_qemu_e2e == true }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xorriso cpio qemu-system-x86
-          ./tests/test_qemu_e2e.sh "out/${{ steps.versions.outputs.iso_name }}"
-
       - name: Upload ISO and SHA-256 artifact
         uses: actions/upload-artifact@v4
         with:
@@ -74,14 +49,18 @@ jobs:
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Publish GitHub Release on tag push
+      - name: Publish ISO to GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "${TAG}" \
-            "out/${{ steps.versions.outputs.iso_name }}" \
-            "out/${{ steps.versions.outputs.iso_name }}.sha256" \
-            --title "Sparrow Wallet Kiosk ${TAG}" \
-            --generate-notes
+          ISO_FILE="out/${{ steps.versions.outputs.iso_name }}"
+          SHA_FILE="${ISO_FILE}.sha256"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ISO_FILE}" "${SHA_FILE}" --clobber
+          else
+            gh release create "${TAG}" "${ISO_FILE}" "${SHA_FILE}" \
+              --title "Sparrow Wallet Kiosk ${TAG}" \
+              --generate-notes
+          fi

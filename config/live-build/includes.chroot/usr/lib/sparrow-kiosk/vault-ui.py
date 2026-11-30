@@ -4,13 +4,17 @@
 Exit codes consumed by sparrow-kiosk-session.sh:
   0  -> Wallet directory is mounted (LUKS2 unlocked or ephemeral tmpfs) — launch Sparrow
   10 -> Vault locked — re-display unlock screen
+  15 -> Display scale changed live (SIGUSR1) — redraw UI immediately at updated DPI
   20 -> Power action triggered (shutdown/reboot)
 """
 
 from __future__ import annotations
 
+import os
+import signal
 import sys
 import threading
+from pathlib import Path
 from typing import Any
 
 import gi
@@ -20,109 +24,129 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 sys.path.insert(0, "/usr/lib/sparrow-kiosk")
+import display_scale
 import vault_client
 
 MIN_PASSPHRASE_LEN = 12
+PID_FILE = Path("/tmp/sparrow-vault-ui.pid")
 
-CSS = b"""
-window.vault-screen {
+
+def build_css(scale: float) -> bytes:
+    card_pad_v = int(round(26 * scale))
+    card_pad_h = int(round(32 * scale))
+    info_pad_v = int(round(12 * scale))
+    info_pad_h = int(round(14 * scale))
+    entry_pad_v = int(round(8 * scale))
+    entry_pad_h = int(round(12 * scale))
+    btn_pad_v = int(round(10 * scale))
+    btn_pad_h = int(round(18 * scale))
+    radius = int(round(12 * scale))
+    sm_radius = int(round(6 * scale))
+    return f"""
+window.vault-screen {{
     background-color: #0b1120;
     color: #e2e8f0;
     font-family: "DejaVu Sans", sans-serif;
-}
-.vault-card {
+    font-size: 11pt;
+}}
+scrolledwindow, viewport {{
+    background-color: transparent;
+}}
+.vault-card {{
     background-color: #111827;
     border: 1px solid #1f2937;
-    border-radius: 12px;
-    padding: 28px 32px;
-}
-.card-title {
-    font-size: 22px;
+    border-radius: {radius}px;
+    padding: {card_pad_v}px {card_pad_h}px;
+}}
+.card-title {{
+    font-size: 18pt;
     font-weight: bold;
     color: #f8fafc;
-}
-.card-subtitle {
-    font-size: 13px;
+}}
+.card-subtitle {{
+    font-size: 10.5pt;
     color: #94a3b8;
-}
-.section-label {
-    font-size: 12px;
+}}
+.section-label {{
+    font-size: 10pt;
     font-weight: bold;
     color: #cbd5e1;
-}
-.info-box {
+}}
+.info-box {{
     background-color: #0f172a;
     border: 1px solid #1e293b;
-    border-radius: 8px;
-    padding: 12px 14px;
+    border-radius: {sm_radius}px;
+    padding: {info_pad_v}px {info_pad_h}px;
     color: #cbd5e1;
-    font-size: 12px;
-}
-.error-label {
+    font-size: 10pt;
+}}
+.error-label {{
     color: #fca5a5;
     font-weight: bold;
-    font-size: 12px;
-}
-.status-label {
+    font-size: 10pt;
+}}
+.status-label {{
     color: #93c5fd;
-    font-size: 12px;
-}
-entry {
+    font-size: 10pt;
+}}
+entry {{
     background-color: #0f172a;
     color: #f8fafc;
     border: 1px solid #334155;
-    border-radius: 6px;
-    padding: 8px 10px;
-    font-size: 14px;
+    border-radius: {sm_radius}px;
+    padding: {entry_pad_v}px {entry_pad_h}px;
+    font-size: 11.5pt;
     caret-color: #38bdf8;
-}
-entry:focus {
+}}
+entry:focus {{
     border-color: #38bdf8;
-}
-button.primary-btn {
+}}
+button.primary-btn {{
     background-image: none;
     background-color: #2563eb;
     color: #ffffff;
     border: 1px solid #3b82f6;
-    border-radius: 6px;
-    padding: 10px 18px;
+    border-radius: {sm_radius}px;
+    padding: {btn_pad_v}px {btn_pad_h}px;
     font-weight: bold;
-    font-size: 13px;
-}
-button.primary-btn:hover {
+    font-size: 11pt;
+}}
+button.primary-btn:hover {{
     background-color: #1d4ed8;
-}
-button.secondary-btn {
+}}
+button.secondary-btn {{
     background-image: none;
     background-color: #1e293b;
     color: #cbd5e1;
     border: 1px solid #334155;
-    border-radius: 6px;
-    padding: 8px 14px;
-    font-size: 12px;
-}
-button.secondary-btn:hover {
+    border-radius: {sm_radius}px;
+    padding: {btn_pad_v}px {btn_pad_h}px;
+    font-size: 10.5pt;
+}}
+button.secondary-btn:hover {{
     background-color: #334155;
-}
-button.danger-btn {
+}}
+button.danger-btn {{
     background-image: none;
     background-color: #7f1d1d;
     color: #fecaca;
     border: 1px solid #b91c1c;
-    border-radius: 6px;
-    padding: 8px 14px;
+    border-radius: {sm_radius}px;
+    padding: {btn_pad_v}px {btn_pad_h}px;
     font-weight: bold;
-    font-size: 12px;
-}
-button.danger-btn:hover {
+    font-size: 10.5pt;
+}}
+button.danger-btn:hover {{
     background-color: #991b1b;
-}
-"""
+}}
+""".encode("utf-8")
 
 
 class VaultWindow(Gtk.Window):
     def __init__(self, post_exit: bool = False) -> None:
         super().__init__(title="Sparrow Wallet Kiosk — Vault")
+        self.scale = display_scale.read_scale()
+
         self.set_wmclass("sparrow-kiosk-vault", "Sparrow-kiosk-vault")
         self.set_decorated(False)
         self.get_style_context().add_class("vault-screen")
@@ -131,21 +155,34 @@ class VaultWindow(Gtk.Window):
         self.busy = False
 
         provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
+        provider.load_from_data(build_css(self.scale))
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
         self.connect("delete-event", lambda *_: True)
 
-        # Centering container
+        # Compute responsive card width proportional to display scale without overflowing
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        mon_w = monitor.get_geometry().width
+        card_w = min(int(round(560 * self.scale)), max(420, mon_w - 80))
+
+        # Scrollable centering container prevents vertical clipping at high UI scales
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_shadow_type(Gtk.ShadowType.NONE)
+        self.add(scroller)
+
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.set_halign(Gtk.Align.CENTER)
         outer.set_valign(Gtk.Align.CENTER)
-        self.add(outer)
+        outer.set_margin_top(int(round(16 * self.scale)))
+        outer.set_margin_bottom(int(round(16 * self.scale)))
+        scroller.add(outer)
 
-        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        self.card.set_size_request(540, -1)
+        self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=int(round(13 * self.scale)))
+        self.card.set_size_request(card_w, -1)
         self.card.get_style_context().add_class("vault-card")
         outer.pack_start(self.card, False, False, 0)
 
@@ -164,7 +201,7 @@ class VaultWindow(Gtk.Window):
         s = Gtk.Label(label=subtitle)
         s.set_xalign(0)
         s.set_line_wrap(True)
-        s.set_max_width_chars(62)
+        s.set_max_width_chars(58)
         s.get_style_context().add_class("card-subtitle")
         self.card.pack_start(s, False, False, 0)
 
@@ -174,6 +211,7 @@ class VaultWindow(Gtk.Window):
         self.status_lbl = Gtk.Label(label="")
         self.status_lbl.set_xalign(0)
         self.status_lbl.set_line_wrap(True)
+        self.status_lbl.set_max_width_chars(58)
         self.status_lbl.get_style_context().add_class("status-label")
         row.pack_start(self.spinner, False, False, 0)
         row.pack_start(self.status_lbl, True, True, 0)
@@ -182,6 +220,7 @@ class VaultWindow(Gtk.Window):
         self.error_lbl = Gtk.Label(label="")
         self.error_lbl.set_xalign(0)
         self.error_lbl.set_line_wrap(True)
+        self.error_lbl.set_max_width_chars(58)
         self.error_lbl.get_style_context().add_class("error-label")
         self.card.pack_start(self.error_lbl, False, False, 0)
 
@@ -484,11 +523,28 @@ class VaultWindow(Gtk.Window):
 
 def main() -> int:
     post_exit = "--post-exit" in sys.argv
-    win = VaultWindow(post_exit=post_exit)
-    win.show_all()
-    win.maximize()
-    Gtk.main()
-    return win.exit_code
+    PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    try:
+        win = VaultWindow(post_exit=post_exit)
+
+        def _on_rescale() -> bool:
+            if not win.busy:
+                win.exit_code = 15
+                Gtk.main_quit()
+            return False
+
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _on_rescale)
+
+        win.show_all()
+        win.maximize()
+        Gtk.main()
+        return win.exit_code
+    finally:
+        try:
+            if PID_FILE.exists() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                PID_FILE.unlink()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
