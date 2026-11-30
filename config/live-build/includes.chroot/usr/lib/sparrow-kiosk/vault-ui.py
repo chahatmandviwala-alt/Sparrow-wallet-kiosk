@@ -164,6 +164,7 @@ class VaultWindow(Gtk.Window):
         s = Gtk.Label(label=subtitle)
         s.set_xalign(0)
         s.set_line_wrap(True)
+        s.set_max_width_chars(62)
         s.get_style_context().add_class("card-subtitle")
         self.card.pack_start(s, False, False, 0)
 
@@ -382,6 +383,7 @@ class VaultWindow(Gtk.Window):
             threading.Thread(target=worker, daemon=True).start()
 
         init_btn.connect("clicked", do_init)
+        pw1.connect("activate", lambda *_: pw2.grab_focus())
         pw2.connect("activate", do_init)
         ephemeral_btn.connect("clicked", lambda *_: self._start_ephemeral())
 

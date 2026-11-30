@@ -209,26 +209,9 @@ class KioskBar(Gtk.Window):
         self._bar_x = geom.x
 
     def _on_realize(self, _widget: Gtk.Widget) -> None:
-        gdk_win = self.get_window()
-        if gdk_win is None:
-            return
-        # Reserve top screen space via EWMH _NET_WM_STRUT_PARTIAL
-        Gdk.property_change(
-            gdk_win,
-            Gdk.Atom.intern("_NET_WM_STRUT_PARTIAL", False),
-            Gdk.Atom.intern("CARDINAL", False),
-            32,
-            Gdk.PropMode.REPLACE,
-            [0, 0, BAR_HEIGHT, 0, 0, 0, 0, 0, self._bar_x, self._bar_x + self._bar_width - 1, 0, 0],
-        )
-        Gdk.property_change(
-            gdk_win,
-            Gdk.Atom.intern("_NET_WM_STRUT", False),
-            Gdk.Atom.intern("CARDINAL", False),
-            32,
-            Gdk.PropMode.REPLACE,
-            [0, 0, BAR_HEIGHT, 0],
-        )
+        # Top 38px viewport margin is reserved natively by openbox-rc.xml (<margins><top>38</top>).
+        # Keep the dock pinned at (x, 0) on realization.
+        self.move(self._bar_x, 0)
 
     def _set_pill_class(self, widget: Gtk.Widget, cls: str) -> None:
         ctx = widget.get_style_context()
@@ -293,15 +276,19 @@ class KioskBar(Gtk.Window):
     def _confirm(self, title: str, message: str, action_label: str) -> bool:
         dialog = Gtk.MessageDialog(
             transient_for=None,
-            flags=Gtk.DialogFlags.MODAL,
+            modal=True,
             message_type=Gtk.MessageType.WARNING,
             buttons=Gtk.ButtonsType.NONE,
             text=title,
         )
+        dialog.set_title(title)
+        dialog.set_keep_above(True)
         dialog.format_secondary_text(message)
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button(action_label, Gtk.ResponseType.OK)
+        ok_btn = dialog.add_button(action_label, Gtk.ResponseType.OK)
+        ok_btn.get_style_context().add_class("bar-btn-danger")
         dialog.set_position(Gtk.WindowPosition.CENTER)
+        dialog.present()
         resp = dialog.run()
         dialog.destroy()
         return resp == Gtk.ResponseType.OK

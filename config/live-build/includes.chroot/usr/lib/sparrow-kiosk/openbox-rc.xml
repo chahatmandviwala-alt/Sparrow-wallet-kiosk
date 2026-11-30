@@ -97,17 +97,13 @@
     </keybind>
   </keyboard>
 
-  <!-- Strictly minimal mouse bindings: zero desktop/root menus -->
+  <!-- Strictly minimal mouse bindings: zero desktop/root menus.
+       IMPORTANT: Never bind plain Left in context="Frame", as Openbox grabs and
+       swallows Frame clicks without replaying them to client applications. -->
   <mouse>
     <dragThreshold>1</dragThreshold>
     <doubleClickTime>400</doubleClickTime>
     <screenEdgeWarpTime>0</screenEdgeWarpTime>
-    <context name="Frame">
-      <mousebind button="Left" action="Press">
-        <action name="Focus"/>
-        <action name="Raise"/>
-      </mousebind>
-    </context>
     <context name="Titlebar">
       <mousebind button="Left" action="Drag">
         <action name="Move"/>
