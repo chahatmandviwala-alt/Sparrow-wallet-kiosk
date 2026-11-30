@@ -153,6 +153,10 @@ class VaultWindow(Gtk.Window):
         self.post_exit = post_exit
         self.exit_code = 10
         self.busy = False
+        self._refresh_in_flight = False
+        self._poll_timer_id: int | None = None
+        self._view_gen = 0
+        self._current_view_state: str | None = None
 
         provider = Gtk.CssProvider()
         provider.load_from_data(build_css(self.scale))
@@ -186,11 +190,26 @@ class VaultWindow(Gtk.Window):
         self.card.get_style_context().add_class("vault-card")
         outer.pack_start(self.card, False, False, 0)
 
-        self.refresh_state()
+        self.refresh_state(show_loading=True)
 
     def _clear_card(self) -> None:
         for child in self.card.get_children():
             self.card.remove(child)
+
+    def _cancel_poll_timer(self) -> None:
+        if self._poll_timer_id is not None:
+            GLib.source_remove(self._poll_timer_id)
+            self._poll_timer_id = None
+
+    def _schedule_refresh(self, delay_ms: int, *, show_loading: bool = False) -> None:
+        self._cancel_poll_timer()
+
+        def _fire() -> bool:
+            self._poll_timer_id = None
+            self.refresh_state(show_loading=show_loading)
+            return False
+
+        self._poll_timer_id = GLib.timeout_add(delay_ms, _fire)
 
     def _add_header(self, title: str, subtitle: str) -> None:
         t = Gtk.Label(label=title)
@@ -236,27 +255,115 @@ class VaultWindow(Gtk.Window):
             if isinstance(child, (Gtk.Button, Gtk.Entry, Gtk.Box)):
                 child.set_sensitive(not busy)
 
-    def refresh_state(self) -> None:
-        resp = vault_client.request({"cmd": "status"}, timeout=10.0)
-        self._clear_card()
+    def _build_transition_view(self, state: str) -> None:
+        copy = {
+            "loading": (
+                "Connecting to Vault Service",
+                "Checking encrypted wallet vault status...",
+                "Please wait...",
+            ),
+            "locking": (
+                "Locking Encrypted Wallet Vault",
+                "Closing Sparrow Wallet, flushing buffers, unmounting /home/kiosk/wallet, "
+                "and wiping LUKS2 encryption keys from RAM.",
+                "Locking vault...",
+            ),
+            "unlocking": (
+                "Unlocking Encrypted Wallet Vault",
+                "Decrypting LUKS2 volume and mounting /home/kiosk/wallet...",
+                "Unlocking vault...",
+            ),
+            "initializing": (
+                "Initializing Encrypted Wallet Vault",
+                "Formatting LUKS2 partition on the boot USB drive...",
+                "Initializing vault...",
+            ),
+            "powering_off": (
+                "Shutting Down Kiosk",
+                "Encrypted wallet vault locked and RAM caches cleared.",
+                "Powering off...",
+            ),
+            "rebooting": (
+                "Rebooting Kiosk",
+                "Encrypted wallet vault locked and RAM caches cleared.",
+                "Rebooting...",
+            ),
+        }
+        title, subtitle, status_text = copy.get(
+            state, ("Vault Operation in Progress", "Please wait for the vault service to finish.", "Working...")
+        )
+        self._add_header(title, subtitle)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        sp = Gtk.Spinner()
+        sp.start()
+        lbl = Gtk.Label(label=status_text)
+        lbl.set_xalign(0)
+        lbl.get_style_context().add_class("status-label")
+        row.pack_start(sp, False, False, 0)
+        row.pack_start(lbl, True, True, 0)
+        self.card.pack_start(row, False, False, 0)
+
+    def refresh_state(self, *, show_loading: bool = True) -> None:
+        if self._refresh_in_flight:
+            return
+        self._cancel_poll_timer()
+        self._refresh_in_flight = True
+        self._view_gen += 1
+        gen = self._view_gen
+
+        if show_loading:
+            self._current_view_state = "loading"
+            self._clear_card()
+            self._build_transition_view("loading")
+            self.card.show_all()
+
+        def worker() -> None:
+            resp = vault_client.request({"cmd": "status"}, timeout=15.0)
+            GLib.idle_add(self._on_status_loaded, gen, resp)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_status_loaded(self, gen: int, resp: dict[str, Any]) -> bool:
+        self._refresh_in_flight = False
+        if gen != self._view_gen:
+            return False
 
         if not resp.get("ok"):
+            self._current_view_state = "error"
+            self._clear_card()
             self._add_header("Vault Service Unavailable", resp.get("error", "Cannot reach sparrow-vaultd."))
-            retry_btn = Gtk.Button(label="Retry")
+            hint = Gtk.Label(label="Retrying automatically every 2 seconds...")
+            hint.set_xalign(0)
+            hint.get_style_context().add_class("status-label")
+            self.card.pack_start(hint, False, False, 0)
+            retry_btn = Gtk.Button(label="Retry Now")
             retry_btn.get_style_context().add_class("primary-btn")
-            retry_btn.connect("clicked", lambda *_: self.refresh_state())
+            retry_btn.connect("clicked", lambda *_: self.refresh_state(show_loading=True))
             self.card.pack_start(retry_btn, False, False, 0)
             self.card.show_all()
-            return
+            self._schedule_refresh(2000, show_loading=False)
+            return False
 
         state = resp.get("vault_state")
+
+        if state in ("locking", "unlocking", "initializing", "powering_off", "rebooting"):
+            if self._current_view_state != state:
+                self._current_view_state = state
+                self._clear_card()
+                self._build_transition_view(state)
+                self.card.show_all()
+            self._schedule_refresh(400, show_loading=False)
+            return False
+
+        self._current_view_state = state
+        self._clear_card()
 
         if self.post_exit and state in ("unlocked", "ephemeral"):
             self._build_post_exit_view(resp)
         elif state in ("unlocked", "ephemeral"):
             self.exit_code = 0
             GLib.idle_add(Gtk.main_quit)
-            return
+            return False
         elif state == "locked":
             self._build_unlock_view(resp)
         elif state == "uninitialized":
@@ -265,6 +372,7 @@ class VaultWindow(Gtk.Window):
             self._build_unavailable_view(resp)
 
         self.card.show_all()
+        return False
 
     def _build_unlock_view(self, status: dict[str, Any]) -> None:
         part = status.get("vault_partition", "USB")
@@ -494,11 +602,15 @@ class VaultWindow(Gtk.Window):
         self._set_busy(True, "Unmounting /home/kiosk/wallet and wiping LUKS2 key from RAM...")
 
         def worker() -> None:
-            vault_client.request({"cmd": "lock"}, timeout=30.0)
+            res = vault_client.request({"cmd": "lock"}, timeout=60.0)
 
             def done() -> bool:
-                self.exit_code = 10
-                Gtk.main_quit()
+                if res.get("ok"):
+                    self.exit_code = 10
+                    Gtk.main_quit()
+                else:
+                    self._set_busy(False)
+                    self.error_lbl.set_text(res.get("error", "Failed to lock vault."))
                 return False
 
             GLib.idle_add(done)
@@ -509,11 +621,15 @@ class VaultWindow(Gtk.Window):
         self._set_busy(True, f"Locking vault and initiating {action}...")
 
         def worker() -> None:
-            vault_client.request({"cmd": action}, timeout=30.0)
+            res = vault_client.request({"cmd": action}, timeout=60.0)
 
             def done() -> bool:
-                self.exit_code = 20
-                Gtk.main_quit()
+                if res.get("ok"):
+                    self.exit_code = 20
+                    Gtk.main_quit()
+                else:
+                    self._set_busy(False)
+                    self.error_lbl.set_text(res.get("error", f"Failed to execute {action}."))
                 return False
 
             GLib.idle_add(done)
@@ -529,9 +645,11 @@ def main() -> int:
 
         def _on_rescale() -> bool:
             if not win.busy:
+                win._cancel_poll_timer()
                 win.exit_code = 15
                 Gtk.main_quit()
-            return False
+                return False
+            return True
 
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _on_rescale)
 

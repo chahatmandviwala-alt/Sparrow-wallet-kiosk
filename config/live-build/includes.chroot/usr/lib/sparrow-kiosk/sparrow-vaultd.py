@@ -30,6 +30,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,8 @@ MIN_FREE_SPACE_MB = 64
 SECTOR_SIZE = 512
 ALIGN_SECTORS = 2048  # 1 MiB alignment
 MAX_REQUEST_BYTES = 4096
+SOCKET_BACKLOG = 64
+MAX_CONCURRENT_CONNS = 32
 
 logging.basicConfig(
     level=logging.INFO,
@@ -89,29 +92,65 @@ def get_kiosk_ids() -> tuple[int, int]:
     return pw.pw_uid, pw.pw_gid
 
 
+def _unescape_mountinfo(field: str) -> str:
+    return (
+        field.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def get_mount_info(path: Path) -> tuple[bool, str | None, str | None]:
+    """Return (is_mounted, fstype, source) for an exact mountpoint via /proc/self/mountinfo."""
+    target = os.path.normpath(str(path))
+    try:
+        text = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        mounted = False
+        try:
+            mounted = run_cmd(["mountpoint", "-q", target], check=False, timeout=10).returncode == 0
+        except Exception:
+            return False, None, None
+        if not mounted:
+            return False, None, None
+        fs_res = run_cmd(["findmnt", "-n", "-o", "FSTYPE", "--target", target], check=False, timeout=10)
+        src_res = run_cmd(["findmnt", "-n", "-o", "SOURCE", target], check=False, timeout=10)
+        fstype = fs_res.stdout.decode("utf-8", errors="replace").strip() if fs_res.returncode == 0 else None
+        src = src_res.stdout.decode("utf-8", errors="replace").strip() if src_res.returncode == 0 else None
+        return True, fstype or None, src or None
+
+    matched: tuple[bool, str | None, str | None] = (False, None, None)
+    for line in text.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        left_parts = left.split()
+        right_parts = right.split()
+        if len(left_parts) < 5 or len(right_parts) < 2:
+            continue
+        mp = _unescape_mountinfo(left_parts[4])
+        if mp == target:
+            fstype = _unescape_mountinfo(right_parts[0])
+            source = _unescape_mountinfo(right_parts[1])
+            matched = (True, fstype or None, source or None)
+    return matched
+
+
 def is_mountpoint(path: Path) -> bool:
     """Return True if path is an active mountpoint."""
-    try:
-        res = run_cmd(["mountpoint", "-q", str(path)], check=False, timeout=10)
-        return res.returncode == 0
-    except Exception:
-        return False
+    mounted, _fstype, _src = get_mount_info(path)
+    return mounted
 
 
 def get_mount_fstype(path: Path) -> str | None:
-    res = run_cmd(["findmnt", "-n", "-o", "FSTYPE", "--target", str(path)], check=False, timeout=10)
-    if res.returncode != 0:
-        return None
-    fstype = res.stdout.decode("utf-8", errors="replace").strip()
-    return fstype or None
+    mounted, fstype, _src = get_mount_info(path)
+    return fstype if mounted else None
 
 
 def get_mount_source(path: Path) -> str | None:
-    res = run_cmd(["findmnt", "-n", "-o", "SOURCE", str(path)], check=False, timeout=10)
-    if res.returncode != 0:
-        return None
-    src = res.stdout.decode("utf-8", errors="replace").strip()
-    return src or None
+    mounted, _fstype, src = get_mount_info(path)
+    return src if mounted else None
 
 
 def is_usb_block_disk(disk_name: str, sys_block_root: Path = Path("/sys/block")) -> bool:
@@ -284,7 +323,7 @@ def ensure_wallet_dir_perms() -> None:
     os.chmod(WALLET_DIR, 0o700)
 
 
-def stop_sparrow_processes(timeout_sec: float = 8.0) -> None:
+def stop_sparrow_processes(timeout_sec: float = 5.0) -> None:
     """Gracefully terminate Sparrow Wallet processes owned by kiosk so H2 DB flushes cleanly."""
     try:
         kiosk_uid, _ = get_kiosk_ids()
@@ -362,11 +401,14 @@ def wipe_ephemeral_sparrow_state() -> None:
 
 
 def teardown_vault() -> None:
-    """Stop Sparrow, flush buffers, unmount /home/kiosk/wallet, close LUKS mapper, drop caches."""
+    """Stop Sparrow, flush wallet filesystem buffers, unmount /home/kiosk/wallet, close LUKS mapper, drop caches."""
     stop_sparrow_processes()
-    run_cmd(["sync"], check=False, timeout=30)
 
     if is_mountpoint(WALLET_DIR):
+        sync_res = run_cmd(["sync", "-f", str(WALLET_DIR)], check=False, timeout=20)
+        if sync_res.returncode != 0:
+            run_cmd(["sync"], check=False, timeout=20)
+
         unmounted = False
         for _ in range(10):
             res = run_cmd(["umount", str(WALLET_DIR)], check=False, timeout=15)
@@ -395,13 +437,33 @@ def teardown_vault() -> None:
 
 
 class VaultDaemon:
-    """Handles RPC requests from the kiosk UI."""
+    """Handles RPC requests from the kiosk UI concurrently and safely."""
 
-    def get_status(self) -> dict[str, Any]:
+    def __init__(self) -> None:
+        self._op_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._busy_op: str | None = None
+        self._disk_cache: dict[str, Any] | None = None
+
+    def _set_busy_op(self, op: str | None) -> None:
+        with self._state_lock:
+            self._busy_op = op
+
+    def _invalidate_disk_cache(self) -> None:
+        with self._state_lock:
+            self._disk_cache = None
+
+    def _get_disk_info(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return boot USB & LUKS2 partition metadata, caching steady-state USB probes."""
+        with self._state_lock:
+            cached = None if refresh else self._disk_cache
+        if cached is not None:
+            vpart = cached.get("vault_partition")
+            if vpart is None or Path(vpart).exists():
+                return cached
+
         boot_disk = resolve_boot_usb_disk()
         vault_part = find_vault_partition(boot_disk)
-        airgap_ok, net_ifaces, bt_devs = check_airgap_status()
-
         free_space_mb = 0
         can_init = False
         if boot_disk and not vault_part:
@@ -412,8 +474,52 @@ class VaultDaemon:
             except VaultError as exc:
                 log.warning("Geometry inspection failed: %s", exc)
 
-        mounted = is_mountpoint(WALLET_DIR)
-        fstype = get_mount_fstype(WALLET_DIR) if mounted else None
+        info = {
+            "boot_disk": boot_disk,
+            "vault_partition": vault_part,
+            "free_space_mb": free_space_mb,
+            "can_initialize": can_init,
+        }
+        if boot_disk is not None:
+            with self._state_lock:
+                self._disk_cache = info
+        return info
+
+    def get_status(self, *, refresh_disk: bool = False) -> dict[str, Any]:
+        airgap_ok, net_ifaces, bt_devs = check_airgap_status()
+        with self._state_lock:
+            busy_op = self._busy_op
+            cached = self._disk_cache
+
+        if busy_op is not None:
+            info = cached or {
+                "boot_disk": None,
+                "vault_partition": None,
+                "free_space_mb": 0,
+                "can_initialize": False,
+            }
+            return {
+                "ok": True,
+                "boot_disk": info["boot_disk"],
+                "vault_partition": info["vault_partition"],
+                "vault_state": busy_op,
+                "busy_op": busy_op,
+                "mode": "none",
+                "free_space_mb": info["free_space_mb"],
+                "can_initialize": info["can_initialize"],
+                "wallet_dir": str(WALLET_DIR),
+                "airgap_ok": airgap_ok,
+                "net_interfaces": net_ifaces,
+                "bt_devices": bt_devs,
+            }
+
+        info = self._get_disk_info(refresh=refresh_disk)
+        boot_disk = info["boot_disk"]
+        vault_part = info["vault_partition"]
+        free_space_mb = info["free_space_mb"]
+        can_init = info["can_initialize"]
+
+        mounted, fstype, _src = get_mount_info(WALLET_DIR)
 
         if mounted and VAULT_MAPPER_DEV.exists() and fstype == "ext4":
             vault_state = "unlocked"
@@ -436,6 +542,7 @@ class VaultDaemon:
             "boot_disk": boot_disk,
             "vault_partition": vault_part,
             "vault_state": vault_state,
+            "busy_op": None,
             "mode": mode,
             "free_space_mb": free_space_mb,
             "can_initialize": can_init,
@@ -449,6 +556,20 @@ class VaultDaemon:
         if len(passphrase) < MIN_PASSPHRASE_LEN:
             raise VaultError(f"Passphrase must be at least {MIN_PASSPHRASE_LEN} characters long.")
 
+        if not self._op_lock.acquire(blocking=False):
+            raise VaultError("Another vault operation is already in progress. Please wait.")
+
+        try:
+            self._set_busy_op("initializing")
+            self._cmd_init_locked(passphrase)
+        finally:
+            self._invalidate_disk_cache()
+            self._set_busy_op(None)
+            self._op_lock.release()
+
+        return self.get_status(refresh_disk=True)
+
+    def _cmd_init_locked(self, passphrase: str) -> None:
         if is_mountpoint(WALLET_DIR) or VAULT_MAPPER_DEV.exists():
             raise VaultError("Vault is already active. Lock it first.")
 
@@ -578,14 +699,26 @@ class VaultDaemon:
             teardown_vault()
             raise
 
-        return self.get_status()
-
     def cmd_unlock(self, passphrase: str) -> dict[str, Any]:
         if not passphrase:
             raise VaultError("Passphrase cannot be empty.")
 
+        if not self._op_lock.acquire(blocking=False):
+            raise VaultError("Another vault operation is already in progress. Please wait.")
+
+        try:
+            self._set_busy_op("unlocking")
+            self._cmd_unlock_locked(passphrase)
+        finally:
+            self._invalidate_disk_cache()
+            self._set_busy_op(None)
+            self._op_lock.release()
+
+        return self.get_status(refresh_disk=True)
+
+    def _cmd_unlock_locked(self, passphrase: str) -> None:
         if is_mountpoint(WALLET_DIR) and VAULT_MAPPER_DEV.exists():
-            return self.get_status()
+            return
 
         # If ephemeral tmpfs was mounted, unmount it cleanly before mounting LUKS2
         if is_mountpoint(WALLET_DIR):
@@ -633,8 +766,6 @@ class VaultDaemon:
             teardown_vault()
             raise
 
-        return self.get_status()
-
     def _mount_decrypted_vault(self) -> None:
         WALLET_DIR.mkdir(parents=True, exist_ok=True)
         run_cmd(
@@ -654,37 +785,53 @@ class VaultDaemon:
         log.info("Mounted LUKS2 vault exclusively at %s", WALLET_DIR)
 
     def cmd_ephemeral(self) -> dict[str, Any]:
-        if is_mountpoint(WALLET_DIR) and VAULT_MAPPER_DEV.exists():
-            raise VaultError("LUKS2 vault is currently unlocked; lock it before switching to ephemeral mode.")
+        if not self._op_lock.acquire(blocking=False):
+            raise VaultError("Another vault operation is already in progress. Please wait.")
 
-        if not is_mountpoint(WALLET_DIR):
-            uid, gid = get_kiosk_ids()
-            WALLET_DIR.mkdir(parents=True, exist_ok=True)
-            run_cmd(
-                [
-                    "mount",
-                    "-t",
-                    "tmpfs",
-                    "-o",
-                    f"size=256M,mode=0700,uid={uid},gid={gid},nodev,nosuid,noexec",
-                    "sparrow-ephemeral-wallet",
-                    str(WALLET_DIR),
-                ],
-                check=True,
-                timeout=15,
-            )
-            log.info("Mounted ephemeral RAM-only wallet tmpfs at %s", WALLET_DIR)
+        try:
+            if is_mountpoint(WALLET_DIR) and VAULT_MAPPER_DEV.exists():
+                raise VaultError("LUKS2 vault is currently unlocked; lock it before switching to ephemeral mode.")
+
+            if not is_mountpoint(WALLET_DIR):
+                uid, gid = get_kiosk_ids()
+                WALLET_DIR.mkdir(parents=True, exist_ok=True)
+                run_cmd(
+                    [
+                        "mount",
+                        "-t",
+                        "tmpfs",
+                        "-o",
+                        f"size=256M,mode=0700,uid={uid},gid={gid},nodev,nosuid,noexec",
+                        "sparrow-ephemeral-wallet",
+                        str(WALLET_DIR),
+                    ],
+                    check=True,
+                    timeout=15,
+                )
+                log.info("Mounted ephemeral RAM-only wallet tmpfs at %s", WALLET_DIR)
+        finally:
+            self._invalidate_disk_cache()
+            self._op_lock.release()
+
         return self.get_status()
 
     def cmd_lock(self) -> dict[str, Any]:
-        teardown_vault()
-        return self.get_status()
+        with self._op_lock:
+            self._set_busy_op("locking")
+            try:
+                teardown_vault()
+            finally:
+                self._invalidate_disk_cache()
+                self._set_busy_op(None)
+        return self.get_status(refresh_disk=True)
 
     def cmd_power(self, action: str) -> dict[str, Any]:
         if action not in ("poweroff", "reboot"):
             raise VaultError("Invalid power action.")
-        teardown_vault()
-        run_cmd(["systemctl", action, "--no-block"], check=False, timeout=15)
+        with self._op_lock:
+            self._set_busy_op("powering_off" if action == "poweroff" else "rebooting")
+            teardown_vault()
+            run_cmd(["systemctl", action, "--no-block"], check=False, timeout=15)
         return {"ok": True, "action": action}
 
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -729,51 +876,18 @@ def verify_peer_credentials(conn: socket.socket) -> bool:
     return uid in allowed_uids
 
 
-def serve_forever() -> None:
-    daemon = VaultDaemon()
-
-    SOCKET_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(SOCKET_DIR, 0o750)
+def _handle_client_connection(
+    conn: socket.socket,
+    daemon: VaultDaemon,
+    sem: threading.BoundedSemaphore,
+    *,
+    check_peer_uid: bool = True,
+) -> None:
     try:
-        kiosk_gid = grp.getgrnam(KIOSK_USER).gr_gid
-        os.chown(SOCKET_DIR, 0, kiosk_gid)
-    except KeyError:
-        kiosk_gid = 0
-
-    if SOCKET_PATH.exists():
-        SOCKET_PATH.unlink()
-
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(str(SOCKET_PATH))
-    os.chown(SOCKET_PATH, 0, kiosk_gid)
-    os.chmod(SOCKET_PATH, 0o660)
-    srv.listen(8)
-
-    running = True
-
-    def _handle_sig(_signum: int, _frame: Any) -> None:
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGTERM, _handle_sig)
-    signal.signal(signal.SIGINT, _handle_sig)
-
-    log.info("Listening on %s", SOCKET_PATH)
-    srv.settimeout(1.0)
-    while running:
-        try:
-            conn, _ = srv.accept()
-        except socket.timeout:
-            continue
-        except OSError as exc:
-            if exc.errno == errno.EINTR:
-                continue
-            raise
-
         with conn:
             conn.settimeout(10.0)
             try:
-                if not verify_peer_credentials(conn):
+                if check_peer_uid and not verify_peer_credentials(conn):
                     resp = {"ok": False, "error": "Unauthorized peer UID."}
                 else:
                     raw = b""
@@ -784,6 +898,8 @@ def serve_forever() -> None:
                         raw += chunk
                         if b"\n" in raw:
                             break
+                    if not raw.strip():
+                        return
                     line = raw.split(b"\n", 1)[0].decode("utf-8", errors="strict")
                     req = json.loads(line)
                     if not isinstance(req, dict):
@@ -799,11 +915,84 @@ def serve_forever() -> None:
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
             except OSError:
                 pass
+    finally:
+        sem.release()
+
+
+def serve_forever(
+    *,
+    socket_path: Path = SOCKET_PATH,
+    daemon: VaultDaemon | None = None,
+    stop_event: threading.Event | None = None,
+    check_peer_uid: bool = True,
+) -> None:
+    daemon = daemon or VaultDaemon()
+    sock_dir = socket_path.parent
+    sock_dir.mkdir(parents=True, exist_ok=True)
+
+    if socket_path == SOCKET_PATH:
+        os.chmod(sock_dir, 0o750)
+        try:
+            kiosk_gid = grp.getgrnam(KIOSK_USER).gr_gid
+            os.chown(sock_dir, 0, kiosk_gid)
+        except KeyError:
+            kiosk_gid = 0
+    else:
+        kiosk_gid = None
+
+    if socket_path.exists():
+        socket_path.unlink()
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(socket_path))
+    if kiosk_gid is not None:
+        os.chown(socket_path, 0, kiosk_gid)
+        os.chmod(socket_path, 0o660)
+    srv.listen(SOCKET_BACKLOG)
+
+    running = True
+
+    if stop_event is None:
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            nonlocal running
+            running = False
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+
+    sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+    log.info("Listening on %s (backlog=%d)", socket_path, SOCKET_BACKLOG)
+    srv.settimeout(0.5)
+    while running and (stop_event is None or not stop_event.is_set()):
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                continue
+            raise
+
+        if not sem.acquire(timeout=2.0):
+            try:
+                conn.sendall(b'{"ok": false, "error": "Vault daemon busy; please retry."}\n')
+            except OSError:
+                pass
+            conn.close()
+            continue
+
+        t = threading.Thread(
+            target=_handle_client_connection,
+            args=(conn, daemon, sem),
+            kwargs={"check_peer_uid": check_peer_uid},
+            daemon=True,
+        )
+        t.start()
 
     srv.close()
-    if SOCKET_PATH.exists():
+    if socket_path.exists():
         try:
-            SOCKET_PATH.unlink()
+            socket_path.unlink()
         except OSError:
             pass
 

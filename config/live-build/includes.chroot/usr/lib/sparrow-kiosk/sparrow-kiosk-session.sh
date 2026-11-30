@@ -39,7 +39,7 @@ is_vault_ready() {
 import sys
 sys.path.insert(0, "/usr/lib/sparrow-kiosk")
 import vault_client
-r = vault_client.request({"cmd": "status"}, timeout=5.0)
+r = vault_client.request({"cmd": "status"}, timeout=10.0)
 sys.exit(0 if r.get("ok") and r.get("vault_state") in ("unlocked", "ephemeral") else 1)
 '
 }

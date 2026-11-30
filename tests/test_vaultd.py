@@ -157,6 +157,181 @@ class TestVaultDaemonSecurity(unittest.TestCase):
         for required_opt in ("nodev", "nosuid", "noexec", "noatime"):
             self.assertIn(required_opt, opts)
 
+    def test_status_stays_fast_and_nonblocking_during_slow_lock(self) -> None:
+        """Regression test: clicking Lock Vault must not trigger Errno 11 or stall status polls."""
+        import socket
+        import threading
+        import time
+
+        client_path = (
+            REPO_ROOT
+            / "config/live-build/includes.chroot/usr/lib/sparrow-kiosk/vault_client.py"
+        )
+        cspec = importlib.util.spec_from_file_location("vault_client_test", client_path)
+        assert cspec and cspec.loader
+        vc = importlib.util.module_from_spec(cspec)
+        cspec.loader.exec_module(vc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "vaultd.sock"
+            stop_ev = threading.Event()
+            lock_entered = threading.Event()
+            daemon = vaultd.VaultDaemon()
+
+            def slow_teardown() -> None:
+                lock_entered.set()
+                time.sleep(0.5)
+
+            with mock.patch.object(vaultd, "teardown_vault", side_effect=slow_teardown), \
+                 mock.patch.object(vaultd, "resolve_boot_usb_disk", return_value="/dev/sda"), \
+                 mock.patch.object(vaultd, "find_vault_partition", return_value="/dev/sda3"), \
+                 mock.patch.object(vaultd, "get_mount_info", return_value=(False, None, None)), \
+                 mock.patch.object(vaultd, "check_airgap_status", return_value=(True, [], [])), \
+                 mock.patch.object(vc, "SOCKET_PATH", sock_path):
+                srv_thread = threading.Thread(
+                    target=vaultd.serve_forever,
+                    kwargs={
+                        "socket_path": sock_path,
+                        "daemon": daemon,
+                        "stop_event": stop_ev,
+                        "check_peer_uid": False,
+                    },
+                    daemon=True,
+                )
+                srv_thread.start()
+                for _ in range(50):
+                    if sock_path.exists():
+                        break
+                    time.sleep(0.02)
+
+                try:
+                    lock_result: dict = {}
+
+                    def run_lock() -> None:
+                        lock_result.update(vc.request({"cmd": "lock"}, timeout=5.0))
+
+                    t_lock = threading.Thread(target=run_lock, daemon=True)
+                    t_lock.start()
+                    self.assertTrue(lock_entered.wait(timeout=2.0))
+
+                    # Blast 20 concurrent status requests while teardown_vault is sleeping
+                    results: list[dict] = []
+                    t0 = time.monotonic()
+                    threads = [
+                        threading.Thread(
+                            target=lambda: results.append(vc.request({"cmd": "status"}, timeout=3.0)),
+                            daemon=True,
+                        )
+                        for _ in range(20)
+                    ]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=3.0)
+                    elapsed = time.monotonic() - t0
+
+                    self.assertEqual(len(results), 20)
+                    for r in results:
+                        self.assertTrue(r.get("ok"), f"Status failed during lock: {r}")
+                    self.assertTrue(
+                        any(r.get("vault_state") == "locking" for r in results),
+                        f"Expected locking state during teardown, got: {results[:3]}",
+                    )
+                    # Must answer immediately rather than blocking behind the 0.5s teardown
+                    self.assertLess(elapsed, 0.45)
+
+                    t_lock.join(timeout=3.0)
+                    self.assertTrue(lock_result.get("ok"))
+                    self.assertEqual(lock_result.get("vault_state"), "locked")
+
+                    final_status = vc.request({"cmd": "status"}, timeout=3.0)
+                    self.assertTrue(final_status.get("ok"))
+                    self.assertEqual(final_status.get("vault_state"), "locked")
+                finally:
+                    stop_ev.set()
+                    srv_thread.join(timeout=2.0)
+
+    def test_vault_client_retries_transient_af_unix_eagain(self) -> None:
+        """Regression test: AF_UNIX connect() returning EAGAIN (Errno 11) must retry until deadline."""
+        import socket
+        import threading
+        import time
+
+        client_path = (
+            REPO_ROOT
+            / "config/live-build/includes.chroot/usr/lib/sparrow-kiosk/vault_client.py"
+        )
+        cspec = importlib.util.spec_from_file_location("vault_client_eagain", client_path)
+        assert cspec and cspec.loader
+        vc = importlib.util.module_from_spec(cspec)
+        cspec.loader.exec_module(vc)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "busy.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+
+            # Fill the 1-slot backlog so the next non-blocking connect hits EAGAIN (Errno 11)
+            fillers = []
+            for _ in range(4):
+                c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                c.setblocking(False)
+                try:
+                    c.connect(str(sock_path))
+                    fillers.append(c)
+                except BlockingIOError:
+                    c.close()
+                    break
+
+            def drain_later() -> None:
+                time.sleep(0.15)
+                while True:
+                    srv.settimeout(0.5)
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        break
+                    with conn:
+                        conn.settimeout(0.2)
+                        try:
+                            data = conn.recv(4096)
+                        except OSError:
+                            data = b""
+                        if data:
+                            conn.sendall(b'{"ok": true, "vault_state": "locked"}\n')
+                            break
+
+            t = threading.Thread(target=drain_later, daemon=True)
+            t.start()
+            try:
+                with mock.patch.object(vc, "SOCKET_PATH", sock_path):
+                    resp = vc.request({"cmd": "status"}, timeout=3.0)
+                self.assertTrue(resp.get("ok"), f"Expected EAGAIN retry to succeed, got: {resp}")
+                self.assertEqual(resp.get("vault_state"), "locked")
+            finally:
+                for c in fillers:
+                    c.close()
+                t.join(timeout=2.0)
+                srv.close()
+
+    def test_disk_cache_avoids_repeated_usb_probing_until_invalidated(self) -> None:
+        d = vaultd.VaultDaemon()
+        with mock.patch.object(vaultd, "resolve_boot_usb_disk", return_value="/dev/sda") as m_boot, \
+             mock.patch.object(vaultd, "find_vault_partition", return_value="/dev/sda3") as m_part, \
+             mock.patch.object(vaultd, "get_mount_info", return_value=(False, None, None)), \
+             mock.patch.object(vaultd, "check_airgap_status", return_value=(True, [], [])), \
+             mock.patch.object(Path, "exists", return_value=True):
+            for _ in range(5):
+                res = d.get_status()
+                self.assertEqual(res["vault_state"], "locked")
+            self.assertEqual(m_boot.call_count, 1)
+            self.assertEqual(m_part.call_count, 1)
+
+            with mock.patch.object(vaultd, "teardown_vault"):
+                d.cmd_lock()
+            self.assertEqual(m_part.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
