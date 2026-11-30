@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Sparrow Wallet Kiosk — Minimal Top Status & Power Bar (GTK3)."""
+"""Sparrow Wallet Kiosk — Minimal Top Status, Scale & Power Bar (GTK3)."""
 
 from __future__ import annotations
 
 import glob
+import os
+import signal
 import sys
 import threading
 import time
@@ -16,86 +18,96 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 sys.path.insert(0, "/usr/lib/sparrow-kiosk")
+import display_scale
 import vault_client
 
-BAR_HEIGHT = 38
+VAULT_UI_PID_FILE = Path("/tmp/sparrow-vault-ui.pid")
+SPARROW_RELAUNCH_FLAG = Path("/tmp/sparrow-relaunch")
 
-CSS = b"""
-window.kiosk-bar {
+
+def build_css(scale: float) -> bytes:
+    pad_v = max(2, int(round(2 * scale)))
+    pad_h = max(7, int(round(8 * scale)))
+    btn_h = max(18, int(round(18 * scale)))
+    radius = max(5, int(round(6 * scale)))
+    pill_radius = max(10, int(round(11 * scale)))
+    return f"""
+window.kiosk-bar {{
     background-color: #0b1120;
     border-bottom: 1px solid #1e293b;
     color: #e2e8f0;
     font-family: "DejaVu Sans", sans-serif;
-    font-size: 12px;
-}
-.brand-title {
+    font-size: 9.5pt;
+}}
+.brand-title {{
     font-weight: bold;
     color: #f8fafc;
-    letter-spacing: 0.6px;
-    padding: 0 8px 0 4px;
-}
-.pill {
-    border-radius: 10px;
-    padding: 3px 10px;
+    letter-spacing: 0.4px;
+    padding: 0 4px 0 2px;
+    font-size: 10pt;
+}}
+.pill {{
+    border-radius: {pill_radius}px;
+    padding: {pad_v}px {pad_h}px;
     font-weight: bold;
-    font-size: 11px;
-}
-.pill-green {
+    font-size: 9pt;
+}}
+.pill-green {{
     background-color: #064e3b;
     color: #6ee7b7;
     border: 1px solid #047857;
-}
-.pill-amber {
+}}
+.pill-amber {{
     background-color: #78350f;
     color: #fcd34d;
     border: 1px solid #b45309;
-}
-.pill-red {
+}}
+.pill-red {{
     background-color: #7f1d1d;
     color: #fca5a5;
     border: 1px solid #b91c1c;
-}
-.pill-slate {
+}}
+.pill-slate {{
     background-color: #1e293b;
     color: #94a3b8;
     border: 1px solid #334155;
-}
-.meta-label {
+}}
+.meta-label {{
     color: #cbd5e1;
-    padding: 0 6px;
-    font-size: 11px;
-}
-button.bar-btn {
+    padding: 0 4px;
+    font-size: 9pt;
+}}
+button.bar-btn {{
     background-image: none;
     background-color: #1e293b;
     color: #e2e8f0;
     border: 1px solid #334155;
-    border-radius: 5px;
-    padding: 2px 10px;
-    min-height: 24px;
-    font-size: 11px;
+    border-radius: {radius}px;
+    padding: {pad_v}px {pad_h}px;
+    min-height: {btn_h}px;
+    font-size: 9pt;
     font-weight: bold;
-}
-button.bar-btn:hover {
+}}
+button.bar-btn:hover {{
     background-color: #334155;
-}
-button.bar-btn-warn {
+}}
+button.bar-btn-warn {{
     background-color: #7c2d12;
     border-color: #c2410c;
     color: #fed7aa;
-}
-button.bar-btn-warn:hover {
+}}
+button.bar-btn-warn:hover {{
     background-color: #9a3412;
-}
-button.bar-btn-danger {
+}}
+button.bar-btn-danger {{
     background-color: #7f1d1d;
     border-color: #b91c1c;
     color: #fecaca;
-}
-button.bar-btn-danger:hover {
+}}
+button.bar-btn-danger:hover {{
     background-color: #991b1b;
-}
-"""
+}}
+""".encode("utf-8")
 
 
 def read_battery_text() -> str | None:
@@ -117,9 +129,30 @@ def has_webcam() -> bool:
     return len(glob.glob("/dev/video*")) > 0
 
 
+def find_running_sparrow_pids() -> list[int]:
+    """Find Sparrow Wallet JVM processes owned by the current user."""
+    my_uid = os.getuid()
+    pids: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != my_uid:
+                continue
+            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", errors="replace")
+            if "sparrowwallet" in cmdline.lower() or "com.sparrowwallet" in cmdline:
+                pids.append(int(entry.name))
+        except OSError:
+            continue
+    return pids
+
+
 class KioskBar(Gtk.Window):
     def __init__(self) -> None:
         super().__init__(title="Sparrow Kiosk Bar")
+        self.scale = display_scale.read_scale()
+        self.bar_height = display_scale.bar_height_for_scale(self.scale)
+
         self.set_wmclass("sparrow-kiosk-bar", "Sparrow-kiosk-bar")
         self.set_decorated(False)
         self.set_resizable(False)
@@ -129,18 +162,20 @@ class KioskBar(Gtk.Window):
         self.get_style_context().add_class("kiosk-bar")
 
         provider = Gtk.CssProvider()
-        provider.load_from_data(CSS)
+        provider.load_from_data(build_css(self.scale))
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
         self._apply_geometry()
 
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        box.set_margin_start(10)
-        box.set_margin_end(10)
-        box.set_margin_top(4)
-        box.set_margin_bottom(4)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=max(6, int(round(8 * self.scale))))
+        margin_h = max(8, int(round(10 * self.scale)))
+        margin_v = max(3, int(round(4 * self.scale)))
+        box.set_margin_start(margin_h)
+        box.set_margin_end(margin_h)
+        box.set_margin_top(margin_v)
+        box.set_margin_bottom(margin_v)
         self.add(box)
 
         # Left side: Brand + Air-Gap status + Vault status
@@ -162,7 +197,7 @@ class KioskBar(Gtk.Window):
         spacer = Gtk.Box()
         box.pack_start(spacer, True, True, 0)
 
-        # Right side: Webcam + Battery + UTC Clock + Controls
+        # Right side: Webcam + Battery + UTC Clock + Scale + Controls
         self.cam_label = Gtk.Label(label="NO CAM")
         self.cam_label.get_style_context().add_class("meta-label")
         box.pack_start(self.cam_label, False, False, 0)
@@ -174,6 +209,12 @@ class KioskBar(Gtk.Window):
         self.clock_label = Gtk.Label(label="--:-- UTC")
         self.clock_label.get_style_context().add_class("meta-label")
         box.pack_start(self.clock_label, False, False, 0)
+
+        self.scale_btn = Gtk.Button(label=f"{int(round(self.scale * 100))}%")
+        self.scale_btn.set_tooltip_text("Click to cycle display scaling")
+        self.scale_btn.get_style_context().add_class("bar-btn")
+        self.scale_btn.connect("clicked", self.on_scale_clicked)
+        box.pack_start(self.scale_btn, False, False, 0)
 
         self.lock_btn = Gtk.Button(label="Lock Vault")
         self.lock_btn.get_style_context().add_class("bar-btn")
@@ -203,14 +244,13 @@ class KioskBar(Gtk.Window):
         monitor = display.get_primary_monitor() or display.get_monitor(0)
         geom = monitor.get_geometry()
         self.move(geom.x, geom.y)
-        self.set_size_request(geom.width, BAR_HEIGHT)
-        self.resize(geom.width, BAR_HEIGHT)
+        self.set_size_request(geom.width, self.bar_height)
+        self.resize(geom.width, self.bar_height)
         self._bar_width = geom.width
         self._bar_x = geom.x
 
     def _on_realize(self, _widget: Gtk.Widget) -> None:
-        # Top 38px viewport margin is reserved natively by openbox-rc.xml (<margins><top>38</top>).
-        # Keep the dock pinned at (x, 0) on realization.
+        # Top viewport margin is reserved natively by runtime Openbox config (<margins><top>).
         self.move(self._bar_x, 0)
 
     def _set_pill_class(self, widget: Gtk.Widget, cls: str) -> None:
@@ -229,7 +269,7 @@ class KioskBar(Gtk.Window):
         else:
             self.bat_label.hide()
 
-        self.cam_label.set_text("QR CAM READY" if has_webcam() else "NO CAM")
+        self.cam_label.set_text("QR CAM" if has_webcam() else "NO CAM")
 
         def worker() -> None:
             resp = vault_client.request({"cmd": "status"}, timeout=5.0)
@@ -240,44 +280,51 @@ class KioskBar(Gtk.Window):
 
     def _apply_status(self, resp: dict) -> bool:
         if not resp.get("ok"):
-            self.vault_pill.set_text("VAULT DAEMON OFFLINE")
+            self.vault_pill.set_text("VAULT OFFLINE")
+            self.vault_pill.set_tooltip_text("sparrow-vaultd daemon is not responding")
             self._set_pill_class(self.vault_pill, "pill-red")
             self.lock_btn.set_sensitive(False)
             return False
 
         if resp.get("airgap_ok", False):
-            self.airgap_pill.set_text("AIR-GAPPED · OFFLINE")
+            self.airgap_pill.set_text("AIR-GAPPED")
+            self.airgap_pill.set_tooltip_text("Offline: 0 network interfaces, 0 Bluetooth adapters")
             self._set_pill_class(self.airgap_pill, "pill-green")
         else:
-            self.airgap_pill.set_text("WARNING: RADIO/NET DETECTED")
+            self.airgap_pill.set_text("NET/BT DETECTED")
+            self.airgap_pill.set_tooltip_text("Warning: unexpected network or Bluetooth device detected")
             self._set_pill_class(self.airgap_pill, "pill-red")
 
         state = resp.get("vault_state", "unknown")
         if state == "unlocked":
-            self.vault_pill.set_text("VAULT UNLOCKED (LUKS2) · /home/kiosk/wallet")
+            self.vault_pill.set_text("VAULT UNLOCKED (LUKS2)")
+            self.vault_pill.set_tooltip_text("Encrypted persistence active at /home/kiosk/wallet")
             self._set_pill_class(self.vault_pill, "pill-green")
             self.lock_btn.set_sensitive(True)
             self.lock_btn.set_label("Lock Vault")
         elif state == "ephemeral":
-            self.vault_pill.set_text("EPHEMERAL RAM MODE · Wallets NOT Saved")
+            self.vault_pill.set_text("RAM-ONLY · NOT SAVED")
+            self.vault_pill.set_tooltip_text("Ephemeral tmpfs session at /home/kiosk/wallet")
             self._set_pill_class(self.vault_pill, "pill-amber")
             self.lock_btn.set_sensitive(True)
             self.lock_btn.set_label("End Session")
         elif state == "locked":
-            self.vault_pill.set_text("VAULT LOCKED (LUKS2)")
+            self.vault_pill.set_text("VAULT LOCKED")
+            self.vault_pill.set_tooltip_text("LUKS2 partition locked")
             self._set_pill_class(self.vault_pill, "pill-slate")
             self.lock_btn.set_sensitive(False)
         else:
-            self.vault_pill.set_text("VAULT UNINITIALIZED")
+            self.vault_pill.set_text("VAULT SETUP")
+            self.vault_pill.set_tooltip_text("Encrypted wallet partition not yet initialized")
             self._set_pill_class(self.vault_pill, "pill-slate")
             self.lock_btn.set_sensitive(False)
         return False
 
-    def _confirm(self, title: str, message: str, action_label: str) -> bool:
+    def _confirm(self, title: str, message: str, action_label: str, *, danger: bool = True) -> bool:
         dialog = Gtk.MessageDialog(
             transient_for=None,
             modal=True,
-            message_type=Gtk.MessageType.WARNING,
+            message_type=Gtk.MessageType.WARNING if danger else Gtk.MessageType.INFO,
             buttons=Gtk.ButtonsType.NONE,
             text=title,
         )
@@ -286,12 +333,44 @@ class KioskBar(Gtk.Window):
         dialog.format_secondary_text(message)
         dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
         ok_btn = dialog.add_button(action_label, Gtk.ResponseType.OK)
-        ok_btn.get_style_context().add_class("bar-btn-danger")
+        if danger:
+            ok_btn.get_style_context().add_class("bar-btn-danger")
         dialog.set_position(Gtk.WindowPosition.CENTER)
         dialog.present()
         resp = dialog.run()
         dialog.destroy()
         return resp == Gtk.ResponseType.OK
+
+    def on_scale_clicked(self, _btn: Gtk.Button) -> None:
+        new_scale = display_scale.cycle_scale(self.scale)
+        pct = int(round(new_scale * 100))
+
+        # Signal vault-ui.py (if currently open) to redraw immediately at the new DPI
+        if VAULT_UI_PID_FILE.exists():
+            try:
+                pid = int(VAULT_UI_PID_FILE.read_text(encoding="utf-8").strip())
+                os.kill(pid, signal.SIGUSR1)
+            except (OSError, ValueError):
+                pass
+
+        # If Sparrow Wallet is already running, offer an instant reload at the new scale
+        sparrow_pids = find_running_sparrow_pids()
+        if sparrow_pids:
+            if self._confirm(
+                f"Display Scale Set to {pct}%",
+                "Reload Sparrow Wallet now to apply the new display scale? Your encrypted vault will stay unlocked.",
+                "Reload Sparrow",
+                danger=False,
+            ):
+                SPARROW_RELAUNCH_FLAG.write_text("1\n", encoding="utf-8")
+                for pid in sparrow_pids:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+
+        # Re-exec kiosk-bar in place (preserving PID) so GTK3 picks up the updated Xft.dpi and bar height
+        os.execv(sys.executable, [sys.executable, "/usr/lib/sparrow-kiosk/kiosk-bar.py"])
 
     def _run_vault_cmd(self, cmd: str) -> None:
         def worker() -> None:

@@ -78,7 +78,7 @@ Output artifacts are written to `out/`:
 - `out/sparrow-kiosk-2.5.7-amd64.iso`
 - `out/sparrow-kiosk-2.5.7-amd64.iso.sha256`
 
-You can also build and download the ISO directly on GitHub via **Actions -> Build ISO -> Run workflow** (`.github/workflows/build-iso.yml`), with optional toggles for static auditing and QEMU verification, or publish a release automatically by pushing a `v*` git tag.
+You can also build and download the ISO directly on GitHub via **Actions -> Build ISO -> Run workflow** (`.github/workflows/build-iso.yml`), or push/publish a `v*` tag to automatically build and attach the ISO and `.sha256` to the GitHub Release.
 
 ### 2. Audit & Test the Built ISO (Optional)
 
@@ -126,10 +126,11 @@ On first boot, the kiosk detects the unallocated space remaining on the boot USB
 
 1. **Boot from USB** (BIOS or UEFI; disable Secure Boot if your firmware only trusts Microsoft-signed bootloaders).
 2. **Unlock Vault:** Enter your LUKS2 passphrase at the fullscreen unlock screen. (You may also select **RAM-Only** to run ephemereally without persisting any wallets.)
-3. **Verify Status Bar:** Confirm the top bar shows:
-   - Green **`AIR-GAPPED · OFFLINE`** pill (verified live: 0 non-loopback network interfaces, 0 Bluetooth adapters)
-   - Green **`VAULT UNLOCKED (LUKS2) · /home/kiosk/wallet`** pill
-   - **`QR CAM READY`** when a UVC webcam is present
+3. **Verify Status Bar & Display Scale:** Confirm the top bar shows:
+   - Green **`AIR-GAPPED`** pill (verified live: 0 non-loopback network interfaces, 0 Bluetooth adapters)
+   - Green **`VAULT UNLOCKED (LUKS2)`** pill (exclusive persistence mounted at `/home/kiosk/wallet`)
+   - **`QR CAM`** when a UVC webcam is present
+   - **Display scale button (`150%`, etc.):** The kiosk automatically detects your screen resolution/DPI on boot and scales both the kiosk UI and Sparrow Wallet. Click the percentage button at any time to cycle scaling live.
 4. **Create / Open Wallets:** Sparrow launches in `OFFLINE` mode with its wallets directory locked to `/home/kiosk/wallet`. All wallets created or saved there persist encrypted on Partition 3 of your USB stick.
 5. **Sign Air-Gapped PSBTs via QR:**
    - On your online watch-only machine, export an unsigned PSBT as an animated QR code (UR / BBQR).
@@ -161,6 +162,8 @@ On first boot, the kiosk detects the unallocated space remaining on the boot USB
 │   ├── flash-usb.sh             # Host USB flasher + LUKS2 SPARROW_WALLET partition creator
 │   └── verify-iso.sh            # Static security auditor for built ISO images
 └── tests/
+    ├── test_display_scale.py    # Unit tests for automatic HiDPI & live display scaling
+    ├── test_kiosk_ui.py         # Regression tests for Openbox clicks, kiosk bar & touchpad config
     ├── test_vaultd.py           # Unit tests for LUKS2 vault daemon security invariants
     ├── test_usb_lockdown.py     # Unit tests for USBGuard rule generation & device policy
     └── test_qemu_e2e.sh         # Full 2-boot QEMU runtime verification harness

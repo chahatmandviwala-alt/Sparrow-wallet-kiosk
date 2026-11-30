@@ -39,6 +39,10 @@ cat > "${SPARROW_HOME}/config" <<'EOF'
 EOF
 chmod 600 "${SPARROW_HOME}/config"
 
+# Apply detected/selected HiDPI scale cleanly to JavaFX (vector fractional scaling)
+UI_SCALE="$(/usr/bin/python3 /usr/lib/sparrow-kiosk/display_scale.py get 2>/dev/null || echo 1.00)"
+export JAVA_TOOL_OPTIONS="-Dglass.gtk.uiScale=${UI_SCALE}"
+
 export HOME="/home/kiosk"
 export XDG_CONFIG_HOME="/home/kiosk/.config"
 export XDG_DATA_HOME="/home/kiosk/.local/share"
